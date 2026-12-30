@@ -175,7 +175,7 @@ def _review_fixture(root):
         c.execute("""INSERT INTO papers (paper_id,doi,title,year,created_at,updated_at)
                      VALUES ('local','10.1234/abc','Trial',2020,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""")
     run_dedupe(**options)
-    db.decide_duplicate("local", "distinct", "reviewer", "Different edition")
+    db.decide_duplicate("local", "distinct", "reviewer", "Different edition", expected_evidence=db.duplicate_evidence("local"))
     run_dedupe(**options)
     assert db.get_paper("local")["duplicate_decision"] == "distinct"
     return db, options
@@ -230,7 +230,7 @@ def test_identity_edit_expires_local_and_counterpart_decisions(tmp_path):
     with db.connection() as c:
         c.execute("""INSERT INTO papers (paper_id,title,possible_duplicate,created_at,updated_at)
                      VALUES ('other','Second','local',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""")
-    db.decide_duplicate("other", "distinct", "reviewer", "Compared editions")
+    db.decide_duplicate("other", "distinct", "reviewer", "Compared editions", expected_evidence=db.duplicate_evidence("other"))
     with db.connection() as c:
         c.execute("UPDATE papers SET status='downloaded' WHERE paper_id='local'")
     assert db.get_paper("other")["duplicate_decision"] == "distinct"
@@ -266,7 +266,7 @@ def test_review_is_invalid_after_local_peer_rename(tmp_path):
     with db.connection() as c:
         c.execute("""INSERT INTO papers(paper_id,title) VALUES ('peer','Prior')""")
         c.execute("UPDATE papers SET possible_duplicate='peer' WHERE paper_id='local'")
-    db.decide_duplicate("local", "distinct", "reviewer", "Different title")
+    db.decide_duplicate("local", "distinct", "reviewer", "Different title", expected_evidence=db.duplicate_evidence("local"))
     with db.connection() as c:
         c.execute("UPDATE papers SET paper_id='moved' WHERE paper_id='peer'")
         c.execute("INSERT INTO papers(paper_id,title) VALUES ('peer','New edition')")
@@ -275,7 +275,7 @@ def test_review_is_invalid_after_local_peer_rename(tmp_path):
 
 def test_corpus_change_cannot_release_a_confirmed_hold(tmp_path):
     db, options = _review_fixture(tmp_path)
-    db.decide_duplicate("local", "same", "reviewer", "Confirmed")
+    db.decide_duplicate("local", "same", "reviewer", "Confirmed", expected_evidence=db.duplicate_evidence("local"))
     with sqlite3.connect(options["registry_db"]) as c:
         c.execute("UPDATE papers SET doi=NULL")
     run_dedupe(**options)
@@ -293,7 +293,7 @@ def test_slow_corpus_lookup_does_not_supersede_newer_review(tmp_path, monkeypatc
             c.execute("UPDATE papers SET year=2017")
         monkeypatch.setattr(script, "build_paper_dedupe_fields", lookup)
         run_dedupe(**options)
-        db.decide_duplicate("local", "same", "reviewer", "Checked new record")
+        db.decide_duplicate("local", "same", "reviewer", "Checked new record", expected_evidence=db.duplicate_evidence("local"))
         return result
 
     monkeypatch.setattr(script, "build_paper_dedupe_fields", slow)

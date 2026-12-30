@@ -127,7 +127,7 @@ def test_recheck_before_publication(selected, caller, change, tmp_path, monkeypa
     marker.write_bytes(b"prior")
     pid = paper["paper_id"]
     if change == "selected":
-        writer.decide_duplicate(pid, "same", "fixture", "duplicate")
+        writer.decide_duplicate(pid, "same", "fixture", "duplicate", expected_evidence=writer.duplicate_evidence(pid))
     else:
         original = BatchBundleBuilder.add_paper
         built = []
@@ -136,7 +136,7 @@ def test_recheck_before_publication(selected, caller, change, tmp_path, monkeypa
             bundle = original(*args, **kwargs)
             built.append(bundle)
             if change == "staged":
-                writer.decide_duplicate(pid, "same", "fixture", "duplicate")
+                writer.decide_duplicate(pid, "same", "fixture", "duplicate", expected_evidence=writer.duplicate_evidence(pid))
             elif change == "identity":
                 writer.update_paper_fields(pid, {"title": "Revision"})
             elif change == "source":
@@ -182,7 +182,7 @@ def test_dispatch_rechecks_queued_bundle(selected, change, tmp_path, monkeypatch
     monkeypatch.setattr(queue, "get_queued_papers", lambda: [queued])
     writer = database.Database(db.db_path)
     if change == "hold":
-        writer.decide_duplicate(pid, "same", "fixture", "duplicate")
+        writer.decide_duplicate(pid, "same", "fixture", "duplicate", expected_evidence=writer.duplicate_evidence(pid))
     elif change == "bytes":
         Path(paper["pdf_path"]).write_bytes(b"replacement")
     elif change == "abstract":
@@ -277,7 +277,7 @@ def test_hold_after_queue_selection_prevents_invocation(selected, tmp_path, monk
     original = queue.batch_invoker.process_bundles
 
     def hold(*args, **kwargs):
-        writer.decide_duplicate(pid, "same", "fixture", "duplicate")
+        writer.decide_duplicate(pid, "same", "fixture", "duplicate", expected_evidence=writer.duplicate_evidence(pid))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(queue.batch_invoker, "process_bundles", hold)
@@ -350,3 +350,106 @@ def test_republish_updates_queue_without_replacing_prior_bundle(selected, tmp_pa
     queue = EaterJobQueue(db, SimpleNamespace(invoke=invoke))
     assert queue.process_queue(output)["success"] == 1
     assert invoked == [current]
+
+
+def test_all_statuses_at_handoff(selected):
+    from eater_interface.handoff_contract import handoff_hold_reason
+    db, paper = selected
+    allowed = {"candidate", "downloaded", "queued_for_eater"}
+    for status in [*database.STATUS_TRANSITIONS, "unexpected", "", None]:
+        assert (handoff_hold_reason(dict(paper, status=status)) is None) == (status in allowed), status
+    for triage in (None, "", "review", "reject", "unknown"):
+        assert handoff_hold_reason(dict(paper, triage_decision=triage))
+    assert handoff_hold_reason(dict(paper, pdf_sha256="0" * 64))
+    assert handoff_hold_reason(dict(paper, pdf_path=None))
+
+
+@pytest.mark.parametrize("status", ["rejected", "processed_success", "unexpected"])
+def test_fresh_terminal_or_unknown_cannot_publish(selected, status, caller, tmp_path, monkeypatch, capsys):
+    db, paper = selected
+    with db.connection() as conn:
+        conn.execute("UPDATE papers SET status=?", (status,))
+    current = db.get_paper(paper["paper_id"])
+    assert publish(caller, db, current, tmp_path / "out", monkeypatch, capsys) == 0
+
+
+@pytest.mark.parametrize("verdict", ["same", "distinct"])
+def test_missing_review_snapshot_is_refused(selected, verdict):
+    db, paper = selected
+    with pytest.raises(ValueError):
+        db.decide_duplicate(paper["paper_id"], verdict, "test", "forgot to attach review")
+
+
+@pytest.mark.parametrize("verdict", ["same", "distinct"])
+@pytest.mark.parametrize("change", ["match", "edition", "peer", "local", "review", "status", "bytes"])
+def test_intervening_change_reopens_review(selected, verdict, change):
+    db, paper = selected
+    pid = paper["paper_id"]
+    writer = database.Database(db.db_path)
+    with writer.connection() as c:
+        c.execute("INSERT INTO papers (paper_id,title) VALUES ('peer','Initial')")
+        c.execute("""UPDATE papers SET possible_duplicate='peer', ae_corpus_match_status='matched',
+                     ae_corpus_match_paper_id='initial' WHERE paper_id=?""", (pid,))
+    seen = db.duplicate_evidence(pid)
+    if change == "bytes":
+        Path(paper["pdf_path"]).write_bytes(b"changed")
+    elif change == "review":
+        writer.decide_duplicate(pid, "same", "other", "checked", expected_evidence=seen)
+    else:
+        sql = {
+            "match": "UPDATE papers SET ae_corpus_match_paper_id='new' WHERE paper_id=?",
+            "edition": "UPDATE papers SET ae_corpus_editions_json='[1]' WHERE paper_id=?",
+            "peer": "UPDATE papers SET title='Revision' WHERE paper_id='peer' AND paper_id!=?",
+            "local": "UPDATE papers SET title='Revision' WHERE paper_id=?",
+            "status": "UPDATE papers SET status='rejected' WHERE paper_id=?",
+        }[change]
+        with writer.connection() as c:
+            c.execute(sql, (pid,))
+    with pytest.raises(ValueError) as exc:
+        db.decide_duplicate(pid, verdict, "test", "initial", expected_evidence=seen)
+    fresh = writer.duplicate_evidence(pid)
+    assert exc.value.current_evidence == fresh != seen
+    with db.connection() as c:
+        assert c.execute("SELECT count(*) FROM human_decisions").fetchone()[0] == int(change == "review")
+    assert duplicate_hold_reason(db.get_paper(pid))
+    db.decide_duplicate(pid, verdict, "test", "rechecked", expected_evidence=fresh)
+    with writer.connection() as c:
+        saved = c.execute("SELECT evidence_json FROM human_decisions ORDER BY id DESC").fetchone()
+    assert json.loads(saved[0]) == fresh
+
+
+def test_status_write_does_not_reopen_rejected(selected, monkeypatch):
+    db, paper = selected
+    pid = paper["paper_id"]
+    original = db.get_paper
+
+    def stale(pid):
+        prior = original(pid)
+        database.Database(db.db_path).update_paper_status(pid, "rejected")
+        return prior
+
+    monkeypatch.setattr(db, "get_paper", stale)
+    assert not db.update_paper_status(pid, "queued_for_eater")
+    assert original(pid)["status"] == "rejected"
+    assert prepare_papers_for_ae(db, [paper], Path(db.db_path).parent / "dry", dry_run=True)["bundled"] == 0
+
+
+@pytest.mark.parametrize("target", ["local", "peer"])
+def test_reviewed_files_are_bound_until_publication(selected, tmp_path, target):
+    db, paper = selected
+    pid = paper["paper_id"]
+    peer = tmp_path / "peer.pdf"
+    peer.write_bytes(b"another edition")
+    with db.connection() as conn:
+        conn.execute("INSERT INTO papers(paper_id,title,pdf_path) VALUES ('peer','Other',?)", (str(peer),))
+        conn.execute("UPDATE papers SET possible_duplicate='peer' WHERE paper_id=?", (pid,))
+    source = Path(paper["pdf_path"])
+    if target == "local":
+        source.write_bytes(b"changed")
+    db.decide_duplicate(pid, "distinct", "test", "compared", expected_evidence=db.duplicate_evidence(pid))
+    if target == "local":
+        source.write_bytes(blank_pdf())
+    else:
+        peer.write_bytes(blank_pdf())
+    current = db.get_paper(pid)
+    assert prepare_papers_for_ae(db, [current], tmp_path / "jobs")["bundled"] == 0

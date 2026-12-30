@@ -617,7 +617,7 @@ def test_duplicate_holds_prevent_bundling(db, monkeypatch, tmp_path, caller):
         path = tmp_path / f"{pid}.pdf"
         path.write_bytes(pid.encode())
         db.add_paper(dict(
-            paper_id=pid, title=pid, year=2001, ingest_method="manual",
+            paper_id=pid, title=pid, year=2001, ingest_method="manual", triage_decision="send_to_eater",
             pdf_path=str(path), pdf_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
         ))
         with db.connection() as conn:
@@ -630,7 +630,7 @@ def test_duplicate_holds_prevent_bundling(db, monkeypatch, tmp_path, caller):
                  "peer" if pid in ("distinct", "matched", "pending") else None, pid),
             )
         if pid in ("distinct", "pending", "same"):
-            db.decide_duplicate(pid, "same" if pid == "same" else "distinct", "test", "fixture")
+            db.decide_duplicate(pid, "same" if pid == "same" else "distinct", "test", "fixture", expected_evidence=db.duplicate_evidence(pid))
         rows.append(db.get_paper(pid))
 
     monkeypatch.setattr(db, "get_papers_by_status", lambda *a, **kw: rows)

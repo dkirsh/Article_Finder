@@ -14,7 +14,7 @@ def test_discovery_job_phase_uses_batch_bundle_builder(monkeypatch, tmp_path: Pa
     pdf_path = tmp_path / "paper.pdf"
     pdf_path.write_bytes(b"%PDF-1.4\n")
     pid = db.add_paper(dict(
-        title="Fixture", year=2001, ingest_method="manual", status="send_to_eater",
+        title="Fixture", year=2001, ingest_method="manual", status="downloaded", triage_decision="send_to_eater",
         pdf_path=str(pdf_path), pdf_sha256=hashlib.sha256(pdf_path.read_bytes()).hexdigest(),
     ))
     orchestrator = DiscoveryOrchestrator(db, email="", job_output_directory=tmp_path / "jobs")

@@ -13,7 +13,9 @@ from contextlib import contextmanager
 
 from core.ae_corpus_dedupe import build_paper_dedupe_fields
 from core.schema_registry import apply_pending_schema_migrations
-from core.paper_identity import IdentityConflict, normalize_doi, normalize_title, resolve_local, supplied, verify_pdf_attachment
+from core.handoff_policy import reviewed_pair
+from core.paper_identity import (IdentityConflict, normalize_doi, normalize_title,
+                                 resolve_local, supplied, verify_pdf_attachment)
 
 # Default database path
 DEFAULT_DB_PATH = Path(__file__).parent.parent / "data" / "article_finder.db"
@@ -363,6 +365,16 @@ def _clean_text(value):
     return " ".join(str(value).casefold().split())
 
 
+class ReviewChanged(ValueError):
+    """The comparison must be displayed again before accepting a decision."""
+
+    def __init__(self, current_evidence):
+        self.current_evidence = current_evidence
+        match = current_evidence["match"]
+        target = match["ae_corpus_match_paper_id"] or match["possible_duplicate"]
+        super().__init__(f"Review evidence missing or changed. Review current match {target!r}.")
+
+
 class Database:
     """Article Finder database operations."""
     
@@ -545,26 +557,39 @@ class Database:
                 raise IdentityConflict("ambiguous DOI lookup")
             return self._row_to_dict(rows[0]) if rows else None
 
-    def decide_duplicate(self, paper_id, verdict, decided_by, reason):
+    @staticmethod
+    def _duplicate_evidence(conn, paper_id):
+        row = conn.execute("SELECT * FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
+        if not row:
+            raise ValueError("unknown paper_id")
+        previous = conn.execute(
+            "SELECT max(id) FROM human_decisions WHERE paper_id=? AND question='duplicate'",
+            (paper_id,),
+        ).fetchone()[0]
+
+        return {
+            **reviewed_pair(conn, row),
+            "state": {k: row[k] for k in ("duplicate_check_pending", "duplicate_decision",
+                                          "status", "triage_decision", "pdf_path", "pdf_bytes")},
+            "previous_review": previous,
+        }
+
+    def duplicate_evidence(self, paper_id):
+        """Return the comparison to display and retain with the review form."""
+        with self.connection() as conn:
+            conn.execute("BEGIN")
+            return self._duplicate_evidence(conn, paper_id)
+
+    def decide_duplicate(self, paper_id, verdict, decided_by, reason, *, expected_evidence=None):
         if verdict not in ("same", "distinct") or not all(
                 isinstance(v, str) and v.strip() for v in (reason, decided_by)):
             raise ValueError("a duplicate decision requires a verdict, reviewer and reason")
         with self.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
-            if not row:
-                raise ValueError("unknown paper_id")
-            edition = ("paper_id", "doi", "title", "authors", "year", "pdf_sha256")
-            match = ("possible_duplicate", "ae_corpus_match_status", "ae_corpus_match_basis",
-                     "ae_corpus_match_paper_id", "ae_corpus_match_candidates_json",
-                     "ae_corpus_editions_json")
-            peer = conn.execute("SELECT * FROM papers WHERE paper_id=?",
-                                (row["possible_duplicate"],)).fetchone()
-            evidence = json.dumps({
-                "edition": {k: row[k] for k in edition},
-                "other": {k: peer[k] for k in edition} if peer else None,
-                "match": {k: row[k] for k in match},
-            }, sort_keys=True)
+            current = self._duplicate_evidence(conn, paper_id)
+            if expected_evidence != current:
+                raise ReviewChanged(current)
+            evidence = json.dumps(current, sort_keys=True)
             conn.execute("UPDATE papers SET duplicate_decision=?, updated_at=? WHERE paper_id=?",
                          (verdict, utc_now_iso(), paper_id))
             conn.execute("""INSERT INTO human_decisions
@@ -588,13 +613,11 @@ class Database:
             )
         
         with self.connection() as conn:
-            conn.execute(
-                "UPDATE papers SET status = ?, updated_at = ? WHERE paper_id = ?",
-                (new_status, utc_now_iso(), paper_id)
-            )
-        
-        return True
-    
+            return conn.execute(
+                "UPDATE papers SET status = ?, updated_at = ? WHERE paper_id = ? AND status = ?",
+                (new_status, utc_now_iso(), paper_id, current_status)
+            ).rowcount == 1
+
     def get_papers_by_status(self, status: str, limit: int = 1000) -> List[Dict]:
         """Get papers by status OR triage_decision field.
         

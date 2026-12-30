@@ -1,5 +1,7 @@
 """Finder persistence keys. No live dependency on Article Eater."""
 
+from core.handoff_policy import duplicate_hold_reason
+
 import hashlib
 import json
 import re
@@ -163,31 +165,6 @@ def verify_pdf_attachment(old, changes):
     if any(value and str(value).strip().lower() != actual for value in digests):
         raise IdentityConflict("PDF SHA-256 mismatch, observed " + actual)
     changes["pdf_bytes"] = size
-
-
-def duplicate_hold_reason(row):
-    required = {
-        "duplicate_check_pending",
-        "duplicate_decision",
-        "possible_duplicate",
-        "ae_corpus_match_status",
-    }
-    if not required.issubset(row.keys()):
-        return "duplicate_check_unknown"
-    if row["duplicate_check_pending"] != 0:
-        return "duplicate_check_pending"
-    if row["duplicate_decision"] == "same":
-        return "duplicate_confirmed"
-    if (row["ae_corpus_match_status"] not in ("unmatched", "matched", "ambiguous")
-            or row["duplicate_decision"] not in (None, "distinct")):
-        return "duplicate_check_unknown"
-    if row["duplicate_decision"] == "distinct":
-        return None
-    if row["possible_duplicate"]:
-        return "possible_duplicate"
-    return {"matched": "matched_in_ae", "ambiguous": "ae_match_ambiguous"}.get(
-        row["ae_corpus_match_status"]
-    )
 
 
 def resolve_local(conn, data):

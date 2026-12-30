@@ -504,10 +504,11 @@ class EaterJobQueue:
     
     def get_queued_papers(self) -> List[Dict]:
         """Get all papers queued for Article Eater."""
-        return [
-            p for p in self.db.get_papers_by_status("queued_for_eater")
-            if p["status"] == "queued_for_eater" and not handoff_hold_reason(p)
-        ]
+        with self.db.connection() as conn:
+            return [
+                p for p in self.db.get_papers_by_status("queued_for_eater")
+                if p["status"] == "queued_for_eater" and not handoff_hold_reason(p, conn)
+            ]
     
     def process_queue(
         self,

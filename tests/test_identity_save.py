@@ -143,8 +143,8 @@ def test_status_edit_does_not_scan_identities(db, monkeypatch):
 def test_duplicate_decision_is_durable(db):
     pid = db.add_paper({"title": "Trial"})
     with pytest.raises(ValueError):
-        db.decide_duplicate(pid, "maybe", "tester", "uncertain")
-    db.decide_duplicate(pid, "distinct", "tester", "different article")
+        db.decide_duplicate(pid, "maybe", "tester", "uncertain", expected_evidence=db.duplicate_evidence(pid))
+    db.decide_duplicate(pid, "distinct", "tester", "different article", expected_evidence=db.duplicate_evidence(pid))
     assert db.get_paper(pid)["duplicate_decision"] == "distinct"
     with db.connection() as c:
         (row,) = c.execute("SELECT * FROM human_decisions WHERE paper_id=?", (pid,))

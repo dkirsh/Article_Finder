@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.database import Database
 from core.paper_identity import duplicate_hold_reason
-from eater_interface.handoff_contract import HandoffBatch, HandoffBlocked
+from eater_interface.handoff_contract import HandoffBatch, HandoffBlocked, check_handoff, handoff_hold_reason
 
 
 # Default output directory for AE job bundles
@@ -62,7 +62,7 @@ def get_papers_with_pdfs(
 
         papers = []
         for row in conn.execute(query, params):
-            if not duplicate_hold_reason(row):
+            if not handoff_hold_reason(row, conn):
                 papers.append(dict(row))
                 if limit and len(papers) >= limit:
                     break
@@ -128,6 +128,14 @@ def prepare_papers_for_ae(
             continue
 
         if dry_run:
+            try:
+                with db.connection() as conn:
+                    conn.execute("BEGIN")
+                    check_handoff(db, conn, paper)
+            except HandoffBlocked as exc:
+                stats["skipped_held"] += 1
+                stats["error_details"].append(f"{paper_id}: {exc}")
+                continue
             print(f"  Would bundle: {paper.get('title', 'Unknown')[:50]}...")
             print(f"    PDF: {pdf_path}")
             stats['bundled'] += 1

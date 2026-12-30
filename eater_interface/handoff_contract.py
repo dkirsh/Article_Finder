@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from core.database import STATUS_TRANSITIONS, utc_now_iso
-from core.paper_identity import duplicate_hold_reason
+from core.handoff_policy import evaluate_handoff
 from .job_bundle_v2 import BatchBundleBuilder, JobBundleBuilder, compute_pdf_hash
 from .output_parser_v2 import (
     OutputImporter,
@@ -35,14 +35,8 @@ class HandoffBlocked(ValueError):
     """The selected paper or file is no longer eligible for handoff."""
 
 
-def handoff_hold_reason(row):
-    """An explicit triage hold applies even when no score went into paper.json."""
-    hold = duplicate_hold_reason(row)
-    if hold:
-        return hold
-    if row["status"] == "rejected" or row["triage_decision"] in ("reject", "review"):
-        return "triage_hold"
-    return None
+def handoff_hold_reason(row, conn=None):
+    return evaluate_handoff(row, conn=conn).reason
 
 
 def check_handoff(db, conn, selected, bundle=None):
@@ -52,7 +46,7 @@ def check_handoff(db, conn, selected, bundle=None):
     ).fetchone()
     if row is None:
         raise HandoffBlocked("missing paper")
-    hold = handoff_hold_reason(row)
+    hold = handoff_hold_reason(row, conn)
     if hold:
         raise HandoffBlocked(hold)
     # Ingest selects raw SQLite rows. Other selectors parse JSON fields.
@@ -87,9 +81,6 @@ def check_handoff(db, conn, selected, bundle=None):
             )
             if json.loads(citations.read_text(encoding="utf-8")) != [db._row_to_dict(r) for r in rows]:
                 raise HandoffBlocked("bundle citations mismatch")
-    actual, size = compute_pdf_hash(Path(current["pdf_path"]))
-    if actual != digest or current["pdf_bytes"] not in (None, size):
-        raise HandoffBlocked("source PDF mismatch")
     return current
 
 
