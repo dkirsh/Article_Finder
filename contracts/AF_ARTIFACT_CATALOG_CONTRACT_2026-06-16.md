@@ -42,3 +42,6 @@ PYTHONPATH=. pytest tests/test_artifact_catalog.py -q
 PYTHONPATH=. ARTIFACT_CATALOG_DB=/tmp/af.db ARTIFACT_CATALOG_HOST="$PWD" python3 scripts/artifact_catalog.py crawl
 PYTHONPATH=. ARTIFACT_CATALOG_DB=/tmp/af.db python3 scripts/artifact_catalog.py doctor   # exit 0
 ```
+
+For identity, review, scoring and eligibility across stages, see the
+[draft pipeline amendment](AF_PIPELINE_AUTHORITY_2026-05-10.md#discovery-through-handoff--draft-amendment-2026-12-30).

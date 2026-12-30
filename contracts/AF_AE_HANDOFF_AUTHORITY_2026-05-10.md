@@ -45,3 +45,6 @@ In `papers`:
 - `cli/main.py doctor --deep`
 - `scripts/verify_af_semantic_integrity.py`
 - `scripts/repair_af_semantic_state.py`
+
+For identity, review, scoring and eligibility across stages, see the
+[draft pipeline amendment](AF_PIPELINE_AUTHORITY_2026-05-10.md#discovery-through-handoff--draft-amendment-2026-12-30).

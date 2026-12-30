@@ -1,0 +1,203 @@
+{
+  "surface": "af_pipeline",
+  "conditions": [
+    {
+      "number": 1,
+      "repo": "finder",
+      "condition": "Rediscovery fills empty fields without replacing populated ones.",
+      "status": "built",
+      "function": "core/database.py:Database._write_paper",
+      "test": "tests/test_identity_save.py::test_discovery_fills_only_blanks_and_reports_once",
+      "real_check": "Replay a copied citation with a new venue and a changed title, then reopen the paper and its conflict history."
+    },
+    {
+      "number": 2,
+      "repo": "finder",
+      "condition": "The same DOI in a recognized alternate spelling resolves to one local identity.",
+      "status": "built",
+      "function": "core/database.py:Database.get_paper_by_doi",
+      "test": "tests/test_identity_save.py::test_legacy_lookup",
+      "real_check": "Offer a copied DOI as a URL and as bare text, then compare row counts and IDs."
+    },
+    {
+      "number": 3,
+      "repo": "finder",
+      "condition": "A decision based on an obsolete comparison cannot clear the current hold.",
+      "status": "built",
+      "function": "core/database.py:Database.decide_duplicate",
+      "test": "tests/test_bundle_handoff.py::test_intervening_change_reopens_review",
+      "real_check": "Change one comparison file on a copy after review starts, then submit the original decision and inspect the hold."
+    },
+    {
+      "number": 4,
+      "repo": "finder",
+      "condition": "A hold added after selection prevents dispatch.",
+      "status": "built",
+      "function": "core/handoff_policy.py:evaluate_handoff",
+      "test": "tests/test_bundle_handoff.py::test_hold_after_queue_selection_prevents_invocation",
+      "real_check": "Set a hold after selecting a copied candidate and count calls to a test receiver."
+    },
+    {
+      "number": 5,
+      "repo": "eater",
+      "condition": "A false PDF digest prevents an arrival plan.",
+      "status": "built",
+      "function": "src/services/article_finder_materialization.py:preflight",
+      "test": "tests/test_article_finder_hardening.py::test_sha_mismatch_candidate_is_skipped",
+      "real_check": "Alter the claimed digest in a test row and compare preflight actions with skips."
+    },
+    {
+      "number": 6,
+      "repo": "eater",
+      "condition": "A competing identity that arrives after planning stops admission.",
+      "status": "built",
+      "function": "src/services/article_finder_materialization.py:gate_check",
+      "test": "tests/test_article_finder_hardening.py::test_gate_rechecks_new_master_identities",
+      "real_check": "Plan an arrival and insert an overlapping identity into the test catalog before running the gate."
+    },
+    {
+      "number": 7,
+      "repo": "eater",
+      "condition": "The abstract reader checks eligibility again before extraction.",
+      "status": "built",
+      "function": "scripts/process_af_abstracts.py:_still_eligible",
+      "test": "tests/test_article_finder_abstract_dispatch.py::test_late_change_no_extraction_or_status_write",
+      "real_check": "Hold a copied candidate after selection and inspect the local status and calls to a test extractor."
+    },
+    {
+      "number": 8,
+      "repo": "finder",
+      "condition": "A failed scoring transaction leaves both scores and decision unchanged.",
+      "status": "built",
+      "function": "core/database.py:Database.store_scoring",
+      "test": "tests/test_scoring_storage.py::test_scores_and_decision_rollback_together",
+      "real_check": "Interrupt the decision write on a copy and compare both tables after reopening."
+    },
+    {
+      "number": 9,
+      "repo": "finder",
+      "condition": "Rescoring replaces stale embedding scores and retains manual values.",
+      "status": "built",
+      "function": "core/database.py:Database.store_scoring",
+      "test": "tests/test_scoring_storage.py::test_rescore_removes_only_stale_embedding_scores",
+      "real_check": "Score the copied set at two fixed similarities and reopen each manually scored node."
+    },
+    {
+      "number": 10,
+      "repo": "finder",
+      "condition": "The bundle carries at most twenty persisted facet scores.",
+      "status": "built",
+      "function": "eater_interface/handoff_contract.py:_bundle_record",
+      "test": "tests/test_scoring_storage.py::test_bundle_uses_top_twenty_persisted_values_without_mutating_paper",
+      "real_check": "Compare each bundled score with the sorted persisted values for the same copied paper."
+    },
+    {
+      "number": 11,
+      "repo": "finder",
+      "condition": "A failed save leaves the discovery pending.",
+      "status": "built",
+      "function": "core/expansion_queue.py:process_queue_item",
+      "test": "tests/test_expansion_queue.py::test_unsuccessful_save_never_marks_processed",
+      "real_check": "Interrupt a queue save and inspect both the queue status and paper count after reopening."
+    },
+    {
+      "number": 12,
+      "repo": "finder",
+      "condition": "Two incompatible titles for one pending DOI preserve both offers for review.",
+      "status": "built",
+      "function": "core/database.py:Database.add_to_expansion_queue",
+      "test": "tests/test_expansion_queue.py::test_competing_doi_title_is_held_before_enrichment",
+      "real_check": "Compare two different copied titles under one DOI and inspect the original row and incoming evidence after attempted promotion."
+    },
+    {
+      "number": 13,
+      "repo": "finder",
+      "condition": "Each incomplete DOI spelling is checked separately.",
+      "status": "built",
+      "function": "search/bounded_expander.py:BoundedExpander._is_duplicate",
+      "test": "tests/test_expansion_queue.py::test_legacy_aliases_are_checked_and_completed_individually",
+      "real_check": "Seed two raw spellings with complementary omissions and replay a complete offer in both priority orders."
+    },
+    {
+      "number": 14,
+      "repo": "finder",
+      "condition": "A compatible abstract variant retains the earlier source and time.",
+      "status": "built",
+      "function": "core/expansion_queue.py:remember_offer",
+      "test": "tests/test_expansion_queue.py::test_legacy_offer_evidence",
+      "real_check": "Compare both stored observations after supplying a replacement abstract and again with no new abstract."
+    },
+    {
+      "number": 15,
+      "repo": "eater",
+      "condition": "The receiver accepts preliminary readings independently.",
+      "status": "built",
+      "function": "contracts/ae_af/schemas/ae.paper.v1.schema.json#/properties/classification",
+      "test": "tests/test_article_finder_paper_contract.py::test_readings_are_individually_optional",
+      "real_check": "Validate three copies of a bundle, each retaining just one optional reading."
+    },
+    {
+      "number": 16,
+      "repo": "eater",
+      "condition": "The receiving schema rejects oversized or malformed score maps.",
+      "status": "built",
+      "function": "contracts/ae_af/schemas/ae.paper.v1.schema.json#/properties/triage/properties/facet_scores",
+      "test": "tests/test_article_finder_paper_contract.py::test_contract_refuses_invalid_values",
+      "real_check": "Add an extra score beyond the allowed count to a copied bundle and inspect the schema error."
+    },
+    {
+      "number": 17,
+      "repo": "finder",
+      "condition": "A low score leaves a paper available for review.",
+      "status": "not built",
+      "function": null,
+      "test": null,
+      "real_check": "Inspect low-scoring and abstract-free candidates in the review list after restart."
+    },
+    {
+      "number": 18,
+      "repo": "finder",
+      "condition": "An unknown article type remains unknown.",
+      "status": "not built",
+      "function": null,
+      "test": null,
+      "real_check": "Compare the first page with the stored type and its uncertainty for ambiguous copies."
+    },
+    {
+      "number": 19,
+      "repo": "finder",
+      "condition": "Every citation, abstract and reference carries source evidence.",
+      "status": "not built",
+      "function": null,
+      "test": null,
+      "real_check": "Sample each kind of value and follow its recorded origin to the copied source."
+    },
+    {
+      "number": 20,
+      "repo": "eater",
+      "condition": "Registration succeeds on the current numbered lifecycle schema.",
+      "status": "not built",
+      "function": null,
+      "test": null,
+      "real_check": "Plan and apply on a fresh migrated copy and verify metadata, files and a second attempt."
+    },
+    {
+      "number": 21,
+      "repo": "finder",
+      "condition": "Every discovery has a recorded outcome across all intake routes.",
+      "status": "not built",
+      "function": null,
+      "test": null,
+      "real_check": "Reconcile input IDs with catalog entries, pending offers, failures and review decisions after interruption."
+    },
+    {
+      "number": 22,
+      "repo": "finder",
+      "status": "built",
+      "condition": "Replaying the same local paper keeps one entry.",
+      "function": "core/paper_identity.py:resolve_local",
+      "test": "tests/test_identity_save.py::test_discovery_replay_does_not_take_ownership",
+      "real_check": "Replay each approved copy in an empty test database and compare local IDs and counts across passes."
+    }
+  ]
+}

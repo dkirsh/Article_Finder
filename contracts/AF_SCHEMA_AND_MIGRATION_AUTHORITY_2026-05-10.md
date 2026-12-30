@@ -47,3 +47,6 @@ health monitor must be able to see that they were applied.
 
 Schema change is not complete merely because the DB opens. The health and test
 surfaces that rely on the changed fields must still pass.
+
+For identity, review, scoring and eligibility across stages, see the
+[draft pipeline amendment](AF_PIPELINE_AUTHORITY_2026-05-10.md#discovery-through-handoff--draft-amendment-2026-12-30).

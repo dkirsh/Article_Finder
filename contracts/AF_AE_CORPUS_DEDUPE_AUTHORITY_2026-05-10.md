@@ -69,3 +69,6 @@ In `papers`:
 The dedupe is not complete because AE overlap could be computed. It is complete
 only when the overlap state has been written into AF `papers`, verified, and
 made part of AF system-health checks.
+
+For identity, review, scoring and eligibility across stages, see the
+[draft pipeline amendment](AF_PIPELINE_AUTHORITY_2026-05-10.md#discovery-through-handoff--draft-amendment-2026-12-30).

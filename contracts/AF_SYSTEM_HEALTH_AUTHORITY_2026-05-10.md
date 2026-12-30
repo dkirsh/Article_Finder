@@ -39,3 +39,6 @@ older `doctor` command, which mainly checked configuration and paths.
 
 The deep verifier must emit machine-readable JSON and fail nonzero when any
 hard integrity condition is violated.
+
+For identity, review, scoring and eligibility across stages, see the
+[draft pipeline amendment](AF_PIPELINE_AUTHORITY_2026-05-10.md#discovery-through-handoff--draft-amendment-2026-12-30).

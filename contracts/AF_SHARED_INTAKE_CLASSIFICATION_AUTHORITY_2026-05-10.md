@@ -80,3 +80,6 @@ In `papers`:
 The classification is not complete because the shared classifier returned a
 result in memory. It is complete only when the DB fields, the triage/topic
 surface, and the audit report all agree.
+
+For identity, review, scoring and eligibility across stages, see the
+[draft pipeline amendment](AF_PIPELINE_AUTHORITY_2026-05-10.md#discovery-through-handoff--draft-amendment-2026-12-30).
