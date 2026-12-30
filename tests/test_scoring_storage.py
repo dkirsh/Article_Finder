@@ -380,3 +380,11 @@ def test_late_score_cannot_reopen_a_rejected_paper(db, paper):
         ))
     assert db.get_paper("one") == previous
     assert db.get_paper_facet_scores("one") == {}
+
+
+def test_bundle_rejects_a_facet_score_above_one(db, ready, tmp_path):
+    db.set_paper_facet_score("one", "n", 1.01, "manual")
+    output = tmp_path / "jobs"
+    with pytest.raises(ValueError):
+        HandoffBatch(db, output).publish(ready)
+    assert not list(output.glob("job_*"))

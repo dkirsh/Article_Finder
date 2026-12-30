@@ -188,7 +188,8 @@
           "type": "object",
           "maxProperties": 20,
           "additionalProperties": {
-            "type": "number"
+            "type": "number",
+            "maximum": 1.0
           }
         }
       }
