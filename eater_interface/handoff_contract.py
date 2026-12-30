@@ -39,6 +39,12 @@ def handoff_hold_reason(row, conn=None):
     return evaluate_handoff(row, conn=conn).reason
 
 
+def _bundle_record(db, paper, *, conn=None):
+    scores = db.get_paper_facet_scores(paper["paper_id"], conn=conn)
+    top = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:20]
+    return dict(paper, facet_scores=dict(top))
+
+
 def check_handoff(db, conn, selected, bundle=None):
     """Check the selected edition and both byte streams under BEGIN IMMEDIATE."""
     row = conn.execute(
@@ -66,7 +72,8 @@ def check_handoff(db, conn, selected, bundle=None):
         # Rebuild metadata from the current record, preserving generated run fields.
         source = meta["source"]
         builder = JobBundleBuilder(bundle, run_id=source["finder_run_id"])
-        record = dict(current, retrieved_at=current["retrieved_at"] or source["retrieved_at"])
+        record = _bundle_record(db, current, conn=conn)
+        record["retrieved_at"] = current["retrieved_at"] or source["retrieved_at"]
         if builder._build_metadata(record, copied, size).to_dict() != meta:
             raise HandoffBlocked("bundle metadata mismatch")
         abstract = bundle / "abstract.txt"
@@ -102,7 +109,8 @@ class HandoffBatch:
             # Keep incomplete jobs out of the watched directory, on the same volume.
             with TemporaryDirectory(dir=output.resolve().parent, prefix=".af-") as stage:
                 batch = BatchBundleBuilder(Path(stage), run_id=self.batch.builder.run_id)
-                staged = batch.add_paper(paper, Path(paper["pdf_path"]), **kwargs)
+                record = _bundle_record(self.db, paper)
+                staged = batch.add_paper(record, Path(paper["pdf_path"]), **kwargs)
                 if not staged:
                     raise ValueError("; ".join(batch.results[-1]["errors"]))
                 final = output / f"{staged.name}_{uuid4().hex}"

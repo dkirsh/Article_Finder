@@ -758,6 +758,52 @@ class Database:
     # CLASSIFICATION OPERATIONS
     # ================================================================
     
+    def store_scoring(self, paper_id: str, scores: Dict[str, float],
+                      fields: Dict[str, Any], method: str = "embedding") -> None:
+        """Replace one derived score set and its triage decision atomically.
+
+        Triage reflects the computed result. A stored score of a different
+        method (including a manual override) wins on a shared node.
+        """
+        if not method or method == "manual":
+            raise ValueError("store_scoring requires a derived scoring method")
+        required = {"triage_score", "triage_decision", "triage_reasons"}
+        if not required <= fields.keys() <= required | {"status"}:
+            raise ValueError("expected triage fields and optional status")
+        now = utc_now_iso()
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            prior = conn.execute("SELECT status FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
+            if not prior or prior["status"] == "rejected":
+                raise ValueError("Cannot score a missing or rejected paper")
+            if "status" in fields and fields["status"] not in STATUS_TRANSITIONS.get(prior["status"], ()):
+                raise ValueError("Paper no longer eligible for scoring transition")
+            conn.execute(
+                "DELETE FROM paper_facet_scores WHERE paper_id=? AND classification_method=?",
+                (paper_id, method),
+            )
+            conn.executemany(
+                """INSERT INTO paper_facet_scores
+                   (paper_id, node_id, score, classification_method, classified_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(paper_id, node_id) DO NOTHING""",
+                ((paper_id, node, float(score), method, now) for node, score in scores.items()),
+            )
+            updated = conn.execute(
+                """UPDATE papers SET triage_score=?, triage_decision=?, triage_reasons=?,
+                          status=COALESCE(?, status), updated_at=? WHERE paper_id=?""",
+                (fields["triage_score"], fields["triage_decision"],
+                 json.dumps(fields["triage_reasons"]), fields.get("status"), now, paper_id),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("unknown paper_id")
+
+    def get_unscored_papers(self) -> List[Dict]:
+        """Select all papers awaiting classification, including deferred ones."""
+        with self.connection() as conn:
+            rows = conn.execute("SELECT * FROM papers WHERE triage_score IS NULL")
+            return [self._row_to_dict(row) for row in rows]
+
     def set_paper_facet_score(
         self, 
         paper_id: str, 
@@ -774,15 +820,16 @@ class Database:
                 (paper_id, node_id, score, method, utc_now_iso())
             )
     
-    def get_paper_facet_scores(self, paper_id: str) -> Dict[str, float]:
+    def get_paper_facet_scores(self, paper_id: str, *, conn=None) -> Dict[str, float]:
         """Get all facet scores for a paper."""
-        with self.connection() as conn:
-            rows = conn.execute(
-                "SELECT node_id, score FROM paper_facet_scores WHERE paper_id = ?",
-                (paper_id,)
-            ).fetchall()
-            
-            return {row['node_id']: row['score'] for row in rows}
+        if conn is None:
+            with self.connection() as conn:
+                return self.get_paper_facet_scores(paper_id, conn=conn)
+        rows = conn.execute(
+            "SELECT node_id, score FROM paper_facet_scores WHERE paper_id = ?",
+            (paper_id,)
+        )
+        return {row['node_id']: row['score'] for row in rows}
     
     def get_papers_by_facet(
         self, 
@@ -933,33 +980,39 @@ class Database:
         doi: str,
         title: Optional[str] = None,
         discovered_from: Optional[str] = None,
-        priority_score: float = 0.5, *, authors=None, year=None
+        priority_score: float = 0.5,
+        *,
+        authors=None,
+        year: Optional[int] = None,
+        abstract: Optional[str] = None,
+        discovery_type: Optional[str] = None,
+        discovery_depth: Optional[int] = None,
+        relevance_score: Optional[float] = None,
     ) -> None:
         """Add a paper to the expansion queue."""
         with self.connection() as conn:
-            # Check if already in queue
-            existing = conn.execute(
-                "SELECT * FROM expansion_queue WHERE doi = ?", (doi,)
-            ).fetchone()
-            
-            if existing:
-                # Increment discovery count
-                conn.execute(
-                    """UPDATE expansion_queue 
-                       SET discovery_count = discovery_count + 1,
-                           priority_score = MAX(priority_score, ?),
-                           updated_at = ?
-                       WHERE doi = ?""",
-                    (priority_score, utc_now_iso(), doi)
-                )
-            else:
-                conn.execute(
-                    """INSERT INTO expansion_queue 
-                       (doi, title, discovered_from, priority_score, authors, year)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (doi, title, discovered_from, priority_score,
-                     json.dumps(authors) if isinstance(authors, list) else authors, year)
-                )
+            conn.execute(
+                """INSERT INTO expansion_queue
+                   (doi, title, discovered_from, priority_score, authors, year,
+                    abstract, discovery_type, discovery_depth, relevance_score)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(doi) DO UPDATE SET
+                       discovery_count = discovery_count + 1,
+                       priority_score = MAX(COALESCE(priority_score, excluded.priority_score),
+                                            excluded.priority_score),
+                       title = COALESCE(NULLIF(title, ''), excluded.title),
+                       discovered_from = COALESCE(discovered_from, excluded.discovered_from),
+                       authors = COALESCE(authors, excluded.authors),
+                       year = COALESCE(year, excluded.year),
+                       abstract = COALESCE(abstract, excluded.abstract),
+                       discovery_type = COALESCE(discovery_type, excluded.discovery_type),
+                       discovery_depth = COALESCE(discovery_depth, excluded.discovery_depth),
+                       relevance_score = COALESCE(relevance_score, excluded.relevance_score),
+                       updated_at = ?""",
+                (doi, title, discovered_from, priority_score,
+                 json.dumps(authors) if isinstance(authors, list) else authors, year,
+                 abstract, discovery_type, discovery_depth, relevance_score, utc_now_iso()),
+            )
     
     def get_expansion_queue(self, status: str = 'pending', limit: int = 50) -> List[Dict]:
         """Get papers in the expansion queue."""

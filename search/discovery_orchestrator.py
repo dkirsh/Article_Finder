@@ -56,6 +56,10 @@ class PhaseStats:
     items_succeeded: int = 0
     items_failed: int = 0
     details: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def failed(self) -> bool:
+        return "error" in self.details or self.items_failed > 0
     
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -242,14 +246,12 @@ class DiscoveryOrchestrator:
             # Phase 3: Expansion (iterative)
             for iteration in range(max_iterations):
                 queued = self._run_expansion_phase(expansion_limit, iteration + 1)
+                self._run_queue_processing_phase()
 
                 # Check for saturation
                 if stop_on_saturation and queued < 5:
                     self._report_progress(f"Saturation reached at iteration {iteration + 1}")
                     break
-
-                # Process expansion queue
-                self._run_queue_processing_phase()
 
             # Phase 4: PDF Acquisition
             self._run_acquisition_phase(pdf_limit)
@@ -273,7 +275,8 @@ class DiscoveryOrchestrator:
             if run_targeted_search:
                 self._run_targeted_search_phase(targeted_search_limit)
 
-            self.current_run.status = "complete"
+            failed = any(phase.failed for phase in self.current_run.phases)
+            self.current_run.status = "complete_with_errors" if failed else "complete"
             self.current_run.completed_at = datetime.utcnow().isoformat()
             self.current_phase = DiscoveryPhase.COMPLETE
 
@@ -307,7 +310,7 @@ class DiscoveryOrchestrator:
             )
             
             stats.items_processed = result.get('total_rows', 0)
-            stats.items_succeeded = result.get('papers_created', 0)
+            stats.items_succeeded = result.get('papers_created', 0) + result.get('papers_updated', 0)
             stats.items_failed = len(result.get('errors', []))
             stats.details = result
             
@@ -323,20 +326,19 @@ class DiscoveryOrchestrator:
         stats = self._start_phase(DiscoveryPhase.CLASSIFYING)
         
         try:
-            from triage.scorer import TaxonomyScorer
-            from triage.taxonomy_loader import TaxonomyLoader
-            
-            # Load taxonomy
-            taxonomy_path = Path(__file__).parent.parent / 'config' / 'taxonomy.yaml'
-            loader = TaxonomyLoader(self.db, taxonomy_path)
-            loader.load_and_store()
-            
-            # Score unscored papers
-            scorer = TaxonomyScorer(self.db)
-            scorer.build_centroids()
-            
-            papers = self.db.search_papers(limit=10000)
-            unscored = [p for p in papers if not p.get('taxonomy_scores')]
+            from triage.scorer import HierarchicalScorer
+            from triage.taxonomy_loader import CentroidBuilder, TaxonomyLoader, TAXONOMY_FILE
+
+            if not self.db.get_taxonomy_nodes():
+                TaxonomyLoader(self.db).load_into_database(TAXONOMY_FILE)
+            builder = CentroidBuilder(self.db)
+            if not builder.get_all_centroids():
+                built = builder.build_all_centroids(auto_score_deferred=False)
+                if built.get('errors'):
+                    stats.details['error'] = built['errors'][0]
+
+            scorer = HierarchicalScorer(self.db)
+            unscored = self.db.get_unscored_papers()
             
             stats.items_processed = len(unscored)
             
@@ -346,6 +348,7 @@ class DiscoveryOrchestrator:
                     stats.items_succeeded += 1
                 except Exception as e:
                     stats.items_failed += 1
+                    stats.details.setdefault('error', str(e))
                     logger.warning(f"Failed to score {paper.get('paper_id')}: {e}")
             
         except Exception as e:
@@ -379,7 +382,7 @@ class DiscoveryOrchestrator:
             
             stats.items_processed = result.scored
             stats.items_succeeded = result.queued
-            stats.items_failed = result.rejected
+            stats.items_failed = result.errors
             stats.details.update(result.to_dict())
             
             queued = result.queued
@@ -395,6 +398,8 @@ class DiscoveryOrchestrator:
     
     def _run_queue_processing_phase(self):
         """Process expansion queue - add queued papers to corpus."""
+        from core.expansion_queue import process_queue_item
+
         stats = self._start_phase(DiscoveryPhase.IMPORTING)
         stats.details['source'] = 'expansion_queue'
         
@@ -404,27 +409,8 @@ class DiscoveryOrchestrator:
             
             for item in queue:
                 try:
-                    # A title queue item already has a local paper and no DOI.
-                    if (item.get("doi") or "").startswith("title:"):
-                        continue
-                    # Create paper record from queue item
-                    paper = {
-                        'doi': item.get('doi'),
-                        'title': item.get('title'),
-                        'authors': item.get('authors', []),
-                        'year': item.get('year'),
-                        'abstract': item.get('abstract'),
-                        'source': 'expansion',
-                        'triage_decision': 'needs_review',
-                    }
-
-                    saved = self.db.save_paper(paper)
-
-                    # Update queue status
-                    self.db.update_expansion_queue_status(item.get('doi'), 'processed')
-                    
-                    stats.items_succeeded += int(saved['created'])
-
+                    created = process_queue_item(self.db, item, source="expansion")
+                    stats.items_succeeded += int(created)
                 except Exception as e:
                     stats.items_failed += 1
                     logger.warning(f"Failed to process queue item: {e}")
@@ -450,9 +436,9 @@ class DiscoveryOrchestrator:
             
             result = downloader.download_all(limit=limit)
             
-            stats.items_processed = result.get('attempted', 0)
+            stats.items_processed = result.get('total', result.get('attempted', 0))
             stats.items_succeeded = result.get('downloaded', 0)
-            stats.items_failed = result.get('not_available', 0)
+            stats.items_failed = result.get('failed', result.get('not_available', 0))
             stats.details = result
             
             self.current_run.total_pdfs_acquired += stats.items_succeeded
@@ -517,6 +503,7 @@ class DiscoveryOrchestrator:
 
             stats.items_processed = result.get('bundles_found', 0)
             stats.items_succeeded = result.get('bundles_processed', 0)
+            stats.items_failed = len(result.get('errors', []))
             stats.details = {
                 'claims_ingested': result.get('claims_ingested', 0),
                 'rules_ingested': result.get('rules_ingested', 0),
@@ -647,7 +634,9 @@ class DiscoveryOrchestrator:
 
             stats.items_processed = total_found
             stats.items_succeeded = total_imported
-            stats.items_failed = total_found - total_imported
+            stats.items_failed = sum(
+                result.get('errors', 0) for result in (theory_result, neural_result, mechanism_result)
+            )
 
             self.current_run.total_papers_discovered += total_found
             self.current_run.total_papers_queued += total_imported

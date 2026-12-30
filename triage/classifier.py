@@ -529,17 +529,12 @@ class TriageFilter:
                 ]
         
         if store_results and self.db:
-            # Store facet scores
-            for node_id, score in result.scores.items():
-                if score >= 0.3:  # Only store meaningful scores
-                    self.db.set_paper_facet_score(paper_id, node_id, score, 'embedding')
-            
-            if self.db.get_paper(paper_id):
-                self.db.update_paper_fields(paper_id, {
-                    'triage_score': result.domain_score,
-                    'triage_decision': result.triage_decision,
-                    'triage_reasons': result.triage_reasons,
-                })
+            scores = {node: score for node, score in result.scores.items() if score >= 0.3}
+            self.db.store_scoring(paper_id, scores, {
+                'triage_score': result.domain_score,
+                'triage_decision': result.triage_decision,
+                'triage_reasons': result.triage_reasons,
+            })
 
         return result
     

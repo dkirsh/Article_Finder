@@ -183,6 +183,13 @@
           "items": {
             "type": "string"
           }
+        },
+        "facet_scores": {
+          "type": "object",
+          "maxProperties": 20,
+          "additionalProperties": {
+            "type": "number"
+          }
         }
       }
     },

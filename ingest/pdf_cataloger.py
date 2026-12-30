@@ -26,6 +26,7 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
+from core.expansion_queue import queue_key_from_title
 from ingest.ae_waiting_room_probe import probe_pdf_against_article_eater
 
 
@@ -559,7 +560,7 @@ class PDFCataloger:
                 paper['paper_id'] = saved['paper_id']
                 self.stats['created' if saved['created'] else 'updated'] += 1
                 if paper.get('topic_decision') == 'possibly_off_topic':
-                    queue_key = paper.get('doi') or self._queue_key_from_title(paper.get('title') or '')
+                    queue_key = paper.get('doi') or queue_key_from_title(paper.get('title') or '')
                     if queue_key:
                         self.db.add_to_expansion_queue(
                             queue_key, title=paper.get('title'),
@@ -916,13 +917,6 @@ class PDFCataloger:
         clean = re.sub(r'[^a-zA-Z\s]', ' ', text).lower()
         return {t for t in clean.split() if len(t) > 3}
 
-    def _queue_key_from_title(self, title: str) -> str:
-        """Generate queue key from title."""
-        key = (title or '').strip().lower()
-        if not key:
-            return ''
-        return 'title:' + hashlib.sha1(key.encode('utf-8')).hexdigest()
-    
     def scan_directory(self, pdf_dir: Path) -> Generator[PDFMetadata, None, None]:
         """
         Scan directory and yield metadata for each PDF.

@@ -154,6 +154,16 @@ def _migration_review_evidence(conn: sqlite3.Connection) -> None:
         END""")
 
 
+def _migration_expansion_queue_metadata(conn: sqlite3.Connection) -> None:
+    for name, kind in (
+        ("abstract", "TEXT"),
+        ("discovery_type", "TEXT"),
+        ("discovery_depth", "INTEGER"),
+        ("relevance_score", "REAL"),
+    ):
+        _add_column_if_missing(conn, "expansion_queue", name, f"{name} {kind}")
+
+
 SCHEMA_MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=3,
@@ -178,6 +188,7 @@ SCHEMA_MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(7, "Expose local collisions and incomplete AE checks", _migration_duplicate_review),
     SchemaMigration(8, "Record identity conflicts and human decisions", _migration_identity_decisions),
     SchemaMigration(9, "Bind duplicate review to both editions", _migration_review_evidence),
+    SchemaMigration(10, "Keep scored discovery metadata in the expansion queue", _migration_expansion_queue_metadata),
 )
 
 

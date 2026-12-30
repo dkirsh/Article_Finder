@@ -79,13 +79,17 @@ class Triage:
     score: float  # 0.0 to 1.0
     decision: str  # e.g., "send_to_eater", "reject", "review"
     reasons: List[str]
+    facet_scores: Optional[Dict[str, float]] = None
     
     def to_dict(self) -> Dict:
-        return {
+        result = {
             "score": self.score,
             "decision": self.decision,
             "reasons": self.reasons
         }
+        if self.facet_scores is not None:
+            result["facet_scores"] = self.facet_scores
+        return result
 
 
 @dataclass
@@ -419,7 +423,8 @@ class JobBundleBuilder:
             triage = Triage(
                 score=float(paper_record.get('triage_score', 0.0)),
                 decision=paper_record.get('triage_decision', 'send_to_eater'),
-                reasons=triage_reasons
+                reasons=triage_reasons,
+                facet_scores=paper_record.get("facet_scores")
             )
         
         # Build optional Rights

@@ -1037,8 +1037,11 @@ def cmd_discover(args):
         for phase in run.phases:
             print(f"  {phase.phase}: {phase.duration_seconds:.1f}s "
                   f"({phase.items_succeeded}/{phase.items_processed} succeeded)")
+            if phase.failed:
+                reason = phase.details.get("error") or f"{phase.items_failed} items failed"
+                print(f"  Failed phase {phase.phase}: {reason}")
         
-        return 0
+        return 1 if run.status == "complete_with_errors" else 0
         
     except Exception as e:
         print(f"\nError: {e}")

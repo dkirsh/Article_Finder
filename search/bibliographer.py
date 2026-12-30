@@ -121,6 +121,8 @@ class CellProgress:
     status: str = 'pending'  # pending, in_progress, complete, error
     last_searched: Optional[str] = None
     error_message: Optional[str] = None
+    papers_failed: int = 0
+    queries_failed: int = 0
 
     def to_dict(self) -> Dict:
         d = asdict(self)
@@ -198,6 +200,7 @@ class OpenAlexSearcher:
     
     def search(self, query: str, limit: int = 50) -> List[Dict]:
         """Search OpenAlex for papers matching query."""
+        self.last_search_failed = False
         papers = []
         
         try:
@@ -225,6 +228,7 @@ class OpenAlexSearcher:
                     papers.append(paper)
                     
         except Exception as e:
+            self.last_search_failed = True
             logger.warning(f"OpenAlex search failed for '{query}': {e}")
         
         return papers
@@ -327,6 +331,7 @@ class SemanticScholarSearcher:
 
     def search(self, query: str, limit: int = 50) -> List[Dict]:
         """Search Semantic Scholar for papers."""
+        self.last_search_failed = False
         papers = []
         
         for retry_without_key in (False, True):
@@ -360,9 +365,11 @@ class SemanticScholarSearcher:
                 ):
                     logger.warning("Semantic Scholar refused the configured key. Retrying without credentials.")
                     continue
+                self.last_search_failed = True
                 logger.warning("Semantic Scholar search failed (%s)", type(e).__name__)
                 break
             except Exception as e:
+                self.last_search_failed = True
                 logger.warning("Semantic Scholar search failed (%s)", type(e).__name__)
                 break
         
@@ -414,6 +421,7 @@ class PubMedSearcher:
     
     def search(self, query: str, limit: int = 50) -> List[Dict]:
         """Search PubMed for papers."""
+        self.last_search_failed = False
         papers = []
         
         try:
@@ -461,6 +469,7 @@ class PubMedSearcher:
             papers = self._parse_xml(fetch_resp.text)
             
         except Exception as e:
+            self.last_search_failed = True
             logger.warning(f"PubMed search failed for '{query}': {e}")
         
         return papers
@@ -479,6 +488,7 @@ class PubMedSearcher:
                     papers.append(paper)
                     
         except Exception as e:
+            self.last_search_failed = True
             logger.warning(f"PubMed XML parse error: {e}")
         
         return papers
@@ -920,6 +930,9 @@ class Bibliographer:
         total_found = 0
         total_imported = 0
         total_rejected = 0
+        papers_failed = 0
+        queries_failed = 0
+        cells_failed = 0
         
         for cell in cells:
             try:
@@ -927,8 +940,12 @@ class Bibliographer:
                 total_found += found
                 total_imported += imported
                 total_rejected += rejected
-                
-                cell.status = 'complete'
+                papers_failed += cell.papers_failed
+                queries_failed += cell.queries_failed
+
+                failures = cell.papers_failed + cell.queries_failed
+                cell.status = 'error' if failures else 'complete'
+                cell.error_message = f"{failures} failed queries or imports" if failures else None
                 cell.last_searched = datetime.now().isoformat()
                 
                 # Save after each cell
@@ -938,6 +955,7 @@ class Bibliographer:
                 time.sleep(2)
                 
             except Exception as e:
+                cells_failed += 1
                 logger.error(f"Error processing cell {cell.cell_id}: {e}")
                 cell.status = 'error'
                 cell.error_message = str(e)
@@ -953,7 +971,12 @@ class Bibliographer:
             'cells_processed': len(cells),
             'papers_found': total_found,
             'papers_imported': total_imported,
-            'papers_rejected': total_rejected
+            'papers_rejected': total_rejected,
+            'papers_duplicate': total_found - total_imported - total_rejected - papers_failed,
+            'papers_failed': papers_failed,
+            'queries_failed': queries_failed,
+            'cells_failed': cells_failed,
+            'errors': papers_failed + queries_failed + cells_failed,
         }
     
     def _load_existing_dois(self):
@@ -1011,6 +1034,7 @@ class Bibliographer:
         """
         logger.info(f"Processing: {cell.factor_name} × {cell.outcome_name}")
         cell.status = 'in_progress'
+        cell.papers_failed = cell.queries_failed = 0
         
         # Generate queries
         queries = self._generate_queries(cell)
@@ -1021,32 +1045,22 @@ class Bibliographer:
         for query in queries[:3]:  # Limit queries per cell
             logger.debug(f"  Query: {query}")
             
-            # OpenAlex
-            try:
-                oa_papers = self.openalex.search(query, limit=limit)
-                all_papers.extend(oa_papers)
-                cell.openalex_found += len(oa_papers)
-                time.sleep(0.5)
-            except Exception as e:
-                logger.debug(f"  OpenAlex error: {e}")
-            
-            # Semantic Scholar
-            try:
-                s2_papers = self.s2.search(query, limit=limit)
-                all_papers.extend(s2_papers)
-                cell.s2_found += len(s2_papers)
-                time.sleep(1)  # S2 is rate-limited
-            except Exception as e:
-                logger.debug(f"  S2 error: {e}")
-            
-            # PubMed
-            try:
-                pm_papers = self.pubmed.search(query, limit=limit)
-                all_papers.extend(pm_papers)
-                cell.pubmed_found += len(pm_papers)
-                time.sleep(0.5)
-            except Exception as e:
-                logger.debug(f"  PubMed error: {e}")
+            for client, counter, delay in (
+                (self.openalex, 'openalex_found', 0.5),
+                (self.s2, 's2_found', 1),
+                (self.pubmed, 'pubmed_found', 0.5),
+            ):
+                try:
+                    papers = client.search(query, limit=limit)
+                    all_papers.extend(papers)
+                    setattr(cell, counter, getattr(cell, counter) + len(papers))
+                    # Clients can return partial results after a request failure.
+                    if getattr(client, 'last_search_failed', False) is True:
+                        cell.queries_failed += 1
+                    time.sleep(delay)
+                except Exception as e:
+                    cell.queries_failed += 1
+                    logger.debug("Search failed: %s", type(e).__name__)
         
         cell.queries_executed = len(queries[:3]) * 3
         
@@ -1066,6 +1080,8 @@ class Bibliographer:
                 imported += 1
             elif result == 'rejected':
                 rejected += 1
+            elif result == 'failed':
+                cell.papers_failed += 1
         
         cell.papers_imported = imported
         cell.papers_rejected = rejected
@@ -1227,7 +1243,7 @@ class Bibliographer:
         """
         Evaluate paper relevance and import if above threshold.
         
-        Returns: 'imported', 'rejected', or 'duplicate'
+        Returns: 'imported', 'deferred', 'rejected', 'duplicate', or 'failed'
         """
         sig = self._signature(paper)
         
@@ -1307,7 +1323,7 @@ class Bibliographer:
             
         except Exception as e:
             logger.debug(f"Import failed: {e}")
-            return 'rejected'
+            return 'failed'
     
     def get_status(self) -> Dict[str, Any]:
         """Get current bibliographer status."""

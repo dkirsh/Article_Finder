@@ -91,15 +91,18 @@ class ExpansionScorer:
     def centroids(self) -> Dict[str, Any]:
         """Load taxonomy centroids from database."""
         if self._centroids is None:
-            self._centroids = {}
-            nodes = self.db.get_taxonomy_nodes()
-            for node in nodes:
-                if node.get('centroid'):
-                    self._centroids[node['id']] = {
-                        'centroid': node['centroid'],
-                        'facet': node.get('facet'),
-                        'level': node.get('level', 1)
-                    }
+            from triage.taxonomy_loader import CentroidBuilder
+
+            vectors = CentroidBuilder(self.db, self.embeddings).get_all_centroids()
+            self._centroids = {
+                node['node_id']: {
+                    'centroid': vectors[node['node_id']],
+                    'facet': node['facet_id'],
+                    'level': node.get('level', 1),
+                }
+                for node in self.db.get_taxonomy_nodes()
+                if node['node_id'] in vectors
+            }
             logger.info(f"Loaded {len(self._centroids)} taxonomy centroids")
         return self._centroids
     

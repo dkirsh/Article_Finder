@@ -26,6 +26,22 @@ def get_database():
 
 db = get_database()
 
+from core.expansion_queue import process_queue_item
+
+
+def queue_score(item):
+    score = item.get("relevance_score")
+    return score if score is not None else (item.get("priority_score") or 0)
+
+
+def accept_item(item):
+    try:
+        return process_queue_item(db, item, source="expansion_queue")
+    except Exception as exc:
+        st.warning(f"Could not add {item.get('title') or 'untitled paper'}: {exc}")
+        return None
+
+
 # Sidebar controls
 st.sidebar.header("Discovery Controls")
 
@@ -106,33 +122,20 @@ with tab2:
         st.info(f"**{len(queue)}** papers in queue (showing first 50)")
         
         for item in queue[:20]:
-            score = item.get('relevance_score', item.get('priority_score', 0)) or 0
-            title = item.get('title', 'Unknown')[:60]
-            doi = item.get('doi', 'no-doi')
-            if (doi or "").startswith("title:"):
-                st.caption("Already cataloged. Needs title-based metadata review.")
-                continue
+            score = queue_score(item)
+            title = (item.get('title') or 'Unknown')[:60]
+            doi = item.get('doi') or ''
             
             col1, col2, col3 = st.columns([0.7, 0.15, 0.15])
             with col1:
                 st.write(f"**{title}**")
-                st.caption(f"DOI: {doi}")
+                st.caption(f"DOI: {doi}" if doi and not doi.startswith("title:") else "No DOI")
             with col2:
                 st.metric("Score", f"{score:.2f}")
             with col3:
                 if st.button("Add", key=f"add_{doi}"):
-                    # Add to corpus
-                    paper = {
-                        'doi': doi,
-                        'title': item.get('title'),
-                        'authors': item.get('authors', []),
-                        'year': item.get('year'),
-                        'source': 'expansion_queue',
-                        'triage_decision': 'needs_review'
-                    }
-                    db.save_paper(paper)
-                    db.update_expansion_queue_status(doi, 'processed')
-                    st.rerun()
+                    if accept_item(item) is not None:
+                        st.rerun()
         
         st.divider()
         
@@ -145,24 +148,17 @@ with tab2:
         with col2:
             if st.button("Accept all above threshold"):
                 accepted = 0
+                failed = 0
                 for item in queue:
-                    if (item.get("doi") or "").startswith("title:"):
-                        continue
-                    score = item.get('relevance_score', item.get('priority_score', 0)) or 0
-                    if score >= min_score:
-                        paper = {
-                            'doi': item.get('doi'),
-                            'title': item.get('title'),
-                            'authors': item.get('authors', []),
-                            'year': item.get('year'),
-                            'source': 'expansion_queue',
-                            'triage_decision': 'needs_review'
-                        }
-                        saved = db.save_paper(paper)
-                        db.update_expansion_queue_status(item.get('doi'), 'processed')
-                        accepted += int(saved['created'])
+                    if queue_score(item) >= min_score:
+                        created = accept_item(item)
+                        if created is None:
+                            failed += 1
+                        else:
+                            accepted += int(created)
                 st.success(f"Accepted {accepted} papers")
-                st.rerun()
+                if not failed:
+                    st.rerun()
     else:
         st.info("Expansion queue is empty")
         st.write("Run expansion to discover new papers:")
@@ -185,9 +181,8 @@ with tab3:
     with col3:
         st.metric("Awaiting Download", len(pending))
     
-    if with_doi:
-        coverage = len(with_pdf) / len(with_doi) * 100
-        coverage_ratio = max(0.0, min(coverage / 100, 1.0))
+    coverage = len(with_pdf) / len(with_doi) * 100 if with_doi else 0.0
+    coverage_ratio = max(0.0, min(coverage / 100, 1.0))
     st.progress(coverage_ratio, text=f"PDF Coverage: {coverage:.1f}%")
     
     st.divider()

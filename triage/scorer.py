@@ -132,13 +132,7 @@ class HierarchicalScorer:
     def score_and_store(self, paper: Dict) -> Dict[str, Any]:
         """Score a paper and store results in database."""
         result = self.score_paper(paper)
-        paper_id = paper['paper_id']
-        
-        # Store node scores
-        for node_id, score in result['node_scores'].items():
-            self.db.set_paper_facet_score(paper_id, node_id, score, method='embedding')
-        
-        self.db.update_paper_fields(paper_id, {
+        self.db.store_scoring(paper['paper_id'], result['node_scores'], {
             'triage_score': result['triage_score'],
             'triage_decision': result['triage_decision'],
             'triage_reasons': result['triage_reasons'],
@@ -262,11 +256,7 @@ class HierarchicalScorer:
                 result = self.score_paper(paper)
 
                 rejected = result['triage_decision'] == 'reject'
-                # Store node scores
-                for node_id, score in result['node_scores'].items():
-                    self.db.set_paper_facet_score(paper['paper_id'], node_id, score, method='embedding')
-
-                self.db.update_paper_fields(paper['paper_id'], {
+                self.db.store_scoring(paper['paper_id'], result['node_scores'], {
                     'triage_score': result['triage_score'],
                     'triage_decision': result['triage_decision'],
                     'triage_reasons': result.get('triage_reasons', []),

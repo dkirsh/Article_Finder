@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from core.expansion_queue import queue_key_from_title
+
 logger = logging.getLogger(__name__)
 
 
@@ -224,8 +226,9 @@ class BoundedExpander:
                             work['discovery_type'] = 'references'
                             work['discovery_depth'] = current_depth + 1
                             candidates.append(work)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.warning(f"Failed to fetch reference {ref_id}: {e}")
+                        stats.errors += 1
                 stats.references_discovered = len([c for c in candidates 
                                                    if c.get('discovery_type') == 'references'])
             except Exception as e:
@@ -268,9 +271,16 @@ class BoundedExpander:
     
     def _add_to_queue(self, scored):
         """Add a scored paper to the expansion queue."""
+        key = (scored.doi or "").strip() or queue_key_from_title(scored.title)
+        if not key:
+            raise ValueError("Cannot queue a discovery without a DOI or title")
+        # SQLite binds NumPy float32 scores as blobs unless explicitly converted.
+        score = float(scored.relevance_score)
         self.db.add_to_expansion_queue(
-            doi=scored.doi, title=scored.title, discovered_from=scored.discovered_from,
-            priority_score=scored.relevance_score, authors=scored.authors, year=scored.year,
+            doi=key, title=scored.title, discovered_from=scored.discovered_from,
+            priority_score=score, authors=scored.authors, year=scored.year,
+            abstract=scored.abstract, discovery_type=scored.discovery_type,
+            discovery_depth=scored.discovery_depth, relevance_score=score,
         )
 
     def expand_corpus(
