@@ -164,6 +164,13 @@ def _migration_expansion_queue_metadata(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(conn, "expansion_queue", name, f"{name} {kind}")
 
 
+def _migration_queue_evidence(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS queue_offer_evidence (
+        id INTEGER PRIMARY KEY, queue_key TEXT NOT NULL, payload TEXT NOT NULL,
+        source TEXT NOT NULL, seen_at TEXT NOT NULL,
+        UNIQUE(queue_key, payload, source))""")
+
+
 SCHEMA_MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=3,
@@ -189,6 +196,7 @@ SCHEMA_MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(8, "Record identity conflicts and human decisions", _migration_identity_decisions),
     SchemaMigration(9, "Bind duplicate review to both editions", _migration_review_evidence),
     SchemaMigration(10, "Keep scored discovery metadata in the expansion queue", _migration_expansion_queue_metadata),
+    SchemaMigration(11, "Preserve original discovery offers", _migration_queue_evidence),
 )
 
 

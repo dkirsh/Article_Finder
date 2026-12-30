@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from core.expansion_queue import queue_key_from_title
+from core.expansion_queue import FIELDS, incompatible, queue_key_from_title
 from core.paper_identity import normalize_doi, supplied
 
 logger = logging.getLogger(__name__)
@@ -93,7 +93,7 @@ class BoundedExpander:
         self._filter = None
         
         # Track what we've seen to avoid duplicates
-        self._seen_dois = set()
+        self._seen_dois = {}
         self._pending = {}
     
     @property
@@ -137,7 +137,7 @@ class BoundedExpander:
         for paper in self.db.search_papers(limit=50000):
             doi = normalize_doi(paper.get("doi"))
             if doi:
-                self._seen_dois.add(doi)
+                self._seen_dois[doi] = paper
         for item in self.db.get_expansion_queue(limit=-1):
             self._index_pending(item["doi"], item)
         logger.info("Loaded %d DOIs for dedup", len(self._seen_dois))
@@ -146,16 +146,24 @@ class BoundedExpander:
         doi = normalize_doi(key)
         if not doi or doi.startswith("title:"):
             return
-        self._seen_dois.add(doi)
-        raw, missing = self._pending.get(doi, (key, ("title", "authors", "year", "abstract")))
-        self._pending[doi] = raw, tuple(k for k in missing if not supplied(k, item.get(k)))
+        self._pending.setdefault(doi, {})[key] = item
 
     def _is_duplicate(self, doi, candidate):
         key = normalize_doi(doi)
-        if key not in self._seen_dois:
-            return False
-        _, missing = self._pending.get(key, (None, ()))
-        return not any(supplied(k, candidate.get(k)) for k in missing)
+        rows = self._pending.get(key)
+        if not rows:
+            old = self._seen_dois.get(key)
+            return old is not None and not incompatible(old, candidate)
+        for row in rows.values():
+            if (supplied("abstract", candidate.get("abstract"))
+                    and candidate["abstract"] != row.get("abstract")):
+                return False  # Keep the variant in source evidence.
+            if incompatible(row, candidate):
+                return False
+            if any(supplied(k, candidate.get(k)) and not supplied(k, row.get(k))
+                   for k in FIELDS):
+                return False
+        return True
 
     def expand_paper(
         self,
@@ -265,16 +273,15 @@ class BoundedExpander:
             raise ValueError("Cannot queue a discovery without a DOI or title")
         # SQLite binds NumPy float32 scores as blobs unless explicitly converted.
         score = float(scored.relevance_score)
-        # A legacy row may use a prefixed or mixed-case spelling as its key.
-        key = self._pending.get(normalize_doi(key), (key, ()))[0]
         result = self.db.add_to_expansion_queue(
             doi=key, title=scored.title, discovered_from=scored.discovered_from,
             priority_score=score, authors=scored.authors, year=scored.year,
             abstract=scored.abstract, discovery_type=scored.discovery_type,
             discovery_depth=scored.discovery_depth, relevance_score=score,
         )
-        if result != "conflict":
-            self._index_pending(key, vars(scored))
+        if result != "conflict" and not key.startswith("title:"):
+            for row in self.db.pending_doi_rows(key):
+                self._index_pending(row["doi"], row)
         return result
 
     def expand_corpus(

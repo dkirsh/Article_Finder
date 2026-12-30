@@ -98,6 +98,9 @@ class AbstractFetcher:
             try:
                 paper = None
                 if doi and not doi.startswith('title:'):
+                    if self.db.queue_identity_held(item):
+                        self.stats['errors'] += 1
+                        continue
                     # The discovery source can be a different, citing paper.
                     paper = self.db.get_paper_by_doi(doi)
                 elif item.get('discovered_from') and normalize_title(title):

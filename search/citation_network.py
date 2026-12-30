@@ -242,6 +242,8 @@ class ExpansionManager:
                 progress_callback(i + 1, len(queue))
             
             try:
+                if not item['doi'].startswith('title:') and self.db.queue_identity_held(item):
+                    raise ValueError("Discovery identity requires review")
                 # Fetch metadata
                 metadata = self.resolver.resolve(item['doi'])
                 

@@ -12,6 +12,7 @@ from typing import Optional, List, Dict, Any
 from contextlib import contextmanager
 
 from core.ae_corpus_dedupe import build_paper_dedupe_fields
+from core.expansion_queue import FIELDS, competing, doi_rows, incompatible, remember_offer
 from core.schema_registry import apply_pending_schema_migrations
 from core.handoff_policy import reviewed_pair
 from core.paper_identity import (IdentityConflict, normalize_doi, normalize_title,
@@ -480,6 +481,12 @@ class Database:
                     return None
             verify_pdf_attachment(old, changes)
             if old and not edit:
+                if (paper.get("source") in ("expansion", "expansion_queue") and
+                        incompatible(self._row_to_dict(old), paper)):
+                    # Receipt of a discovery is not permission to amend the
+                    # existing catalog record. Preserve the entire offer.
+                    self._remember_conflict(conn, paper, "field_differs")
+                    return {"paper_id": pid, "created": False}
                 if (old.get("pdf_path") and changes.get("pdf_path") and
                         old["pdf_path"] != changes["pdf_path"]):
                     # A path and its fingerprint must refer to the same file.
@@ -992,51 +999,95 @@ class Database:
         """Return created, repeat or conflict. Never combine competing title offers."""
         with self.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute("SELECT * FROM expansion_queue WHERE doi=?", (doi,)).fetchone()
-            old = self._row_to_dict(existing) if existing else {}
-            if existing and doi.startswith("title:"):
-                offered = dict(queue_key=doi, title=title, authors=authors, year=year,
-                               abstract=abstract, discovered_from=discovered_from,
-                               discovery_type=discovery_type, discovery_depth=discovery_depth,
-                               relevance_score=relevance_score, priority_score=priority_score)
-                for field in ("title", "authors", "year", "abstract"):
-                    if (supplied(field, old[field]) and supplied(field, offered[field])
-                            and _clean_text(old[field]) != _clean_text(offered[field])):
-                        self._remember_conflict(conn, offered, "expansion_queue_field_differs")
-                        return "conflict"
-            # Legacy rows can store missing metadata as blank strings or JSON [].
-            if supplied("title", old.get("title")):
-                title = old["title"]
-            if supplied("authors", old.get("authors")):
-                authors = old["authors"]
-            if supplied("abstract", old.get("abstract")):
-                abstract = old["abstract"]
-            if supplied("year", old.get("year")):
-                year = old["year"]
-            conn.execute(
-                """INSERT INTO expansion_queue
-                   (doi, title, discovered_from, priority_score, authors, year,
-                    abstract, discovery_type, discovery_depth, relevance_score)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(doi) DO UPDATE SET
-                       discovery_count = discovery_count + 1,
-                       priority_score = MAX(COALESCE(priority_score, excluded.priority_score),
-                                            excluded.priority_score),
-                       title = excluded.title,
-                       discovered_from = COALESCE(discovered_from, excluded.discovered_from),
-                       authors = excluded.authors,
-                       year = excluded.year,
-                       abstract = excluded.abstract,
-                       discovery_type = COALESCE(discovery_type, excluded.discovery_type),
-                       discovery_depth = COALESCE(discovery_depth, excluded.discovery_depth),
-                       relevance_score = COALESCE(relevance_score, excluded.relevance_score),
-                       updated_at = ?""",
-                (doi, title, discovered_from, priority_score,
-                 json.dumps(authors) if isinstance(authors, list) else authors, year,
-                 abstract, discovery_type, discovery_depth, relevance_score, utc_now_iso()),
-            )
-            return "repeat" if existing else "created"
-    
+            offered = dict(queue_key=doi, title=title, authors=authors, year=year,
+                           abstract=abstract, discovered_from=discovered_from,
+                           discovery_type=discovery_type, discovery_depth=discovery_depth,
+                           relevance_score=relevance_score, priority_score=priority_score)
+            if doi.startswith("title:"):
+                matches = conn.execute("SELECT * FROM expansion_queue WHERE doi=?", (doi,))
+            else:
+                offered["doi"] = doi
+                matches = doi_rows(conn, doi)
+            rows = [self._row_to_dict(row) for row in matches]
+            for old in rows:
+                if not conn.execute("SELECT 1 FROM queue_offer_evidence WHERE queue_key=?",
+                                    (old["doi"],)).fetchone():
+                    remember_offer(conn, old["doi"], old, utc_now_iso())
+            for old in rows or [{}]:
+                remember_offer(conn, old.get("doi", doi), offered, utc_now_iso())
+            if competing([*rows, offered]):
+                if "doi" in offered:
+                    offered["existing"] = rows
+                self._remember_conflict(conn, offered, "expansion_queue_field_differs")
+                return "conflict"
+            # A single offer can complete several historical spellings. Never
+            # borrow a missing field from a sibling spelling to do so.
+            for old in rows or [{}]:
+                self._store_queue_offer(conn, old, offered)
+            return "repeat" if rows else "created"
+
+    @staticmethod
+    def _store_queue_offer(conn, old, offered):
+        doi = old.get("doi", offered["queue_key"])
+        # A complete citation replaces an untitled entry as one observation.
+        # If the new abstract is missing, its predecessor keeps its own source
+        # and timestamp in queue_offer_evidence.
+        upgrade = not supplied("title", old.get("title")) and all(
+            supplied(k, offered[k]) for k in ("title", "authors", "year"))
+        title, authors, year, abstract = (
+            offered[k] if not supplied(k, old.get(k)) or (upgrade and supplied(k, offered[k]))
+            else old[k] for k in FIELDS
+        )
+        discovered_from = offered["discovered_from"]
+        priority_score = offered["priority_score"]
+        discovery_type = offered["discovery_type"]
+        discovery_depth = offered["discovery_depth"]
+        relevance_score = offered["relevance_score"]
+        conn.execute(
+            """INSERT INTO expansion_queue
+               (doi, title, discovered_from, priority_score, authors, year,
+                abstract, discovery_type, discovery_depth, relevance_score)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(doi) DO UPDATE SET
+                   discovery_count = discovery_count + 1,
+                   priority_score = MAX(COALESCE(priority_score, excluded.priority_score),
+                                        excluded.priority_score),
+                   title = excluded.title,
+                   discovered_from = COALESCE(discovered_from, excluded.discovered_from),
+                   authors = excluded.authors,
+                   year = excluded.year,
+                   abstract = excluded.abstract,
+                   discovery_type = COALESCE(discovery_type, excluded.discovery_type),
+                   discovery_depth = COALESCE(discovery_depth, excluded.discovery_depth),
+                   relevance_score = COALESCE(relevance_score, excluded.relevance_score),
+                   updated_at = ?""",
+            (doi, title, discovered_from, priority_score,
+             json.dumps(authors) if isinstance(authors, list) else authors, year,
+             abstract, discovery_type, discovery_depth, relevance_score, utc_now_iso()),
+        )
+
+    def pending_doi_rows(self, key):
+        with self.connection() as conn:
+            return [self._row_to_dict(r) for r in doi_rows(conn, key, pending_only=True)]
+
+    def queue_identity_held(self, item):
+        """Check unresolved offers and unexamined legacy aliases before promotion."""
+        key = normalize_doi(item["doi"])
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for row in conn.execute(
+                "SELECT offered FROM identity_conflicts WHERE resolved_at IS NULL "
+                "AND reason='expansion_queue_field_differs'"
+            ):
+                if normalize_doi(json.loads(row[0]).get("doi")) == key:
+                    return True
+            rows = [self._row_to_dict(r) for r in doi_rows(conn, key)]
+            if competing([*rows, item]):
+                self._remember_conflict(conn, dict(item, existing=rows),
+                                        "expansion_queue_field_differs")
+                return True
+            return False
+
     def get_expansion_queue(self, status: str = 'pending', limit: int = 50) -> List[Dict]:
         """Get papers in the expansion queue."""
         with self.connection() as conn:

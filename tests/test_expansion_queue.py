@@ -1,6 +1,7 @@
 """Exercise the discovery queue in isolated SQLite databases."""
 
 import hashlib
+import json
 import runpy
 import sqlite3
 import sys
@@ -53,7 +54,12 @@ def test_upgrade_and_enrich_legacy_queue_entry(tmp_path):
     (row,) = database.Database(path).get_expansion_queue()
     assert row["discovery_count"] == 3
     assert row["priority_score"] == 0.9
-    assert row["abstract"] == "Existing abstract"
+    assert row["abstract"] == "Simulated clouds"
+    with db.connection() as conn:
+        first = conn.execute("SELECT * FROM queue_offer_evidence ORDER BY id").fetchone()
+        assert json.loads(first["payload"])["abstract"] == "Existing abstract"
+        assert first["source"] and first["seen_at"]
+        assert not conn.execute("SELECT 1 FROM identity_conflicts").fetchone()
     assert row["title"] == "Cloud paths"
     assert row["authors"] == ["Group X"]
     assert row["year"] == 2024
@@ -267,7 +273,9 @@ def offer_all(db, *items):
 def test_equal_titles_do_not_hide_distinct_dois(db, tmp_path):
     first, next_item = candidate("10.9999/one"), candidate("10.9999/two")
     next_item.authors, next_item.year = ["Group Y"], 2021
-    stats = offer_all(db, first, next_item, candidate("DOI:10.9999/TWO"))
+    retry = candidate("DOI:10.9999/TWO")
+    retry.authors, retry.year = next_item.authors, next_item.year
+    stats = offer_all(db, first, next_item, retry)
     assert (stats.queued, stats.duplicates_skipped) == (2, 1)
     reopened = database.Database(tmp_path / "queue.db")
     assert run_queue(reopened) == (2, 2, 0)
@@ -343,3 +351,130 @@ def test_reload_enriches_pending_citation(db, tmp_path, title, offer):
     assert row["discovered_from"] == seed
     assert run_queue(db) == (1, 1, 0)
     assert db.get_paper_by_doi(full.doi)["abstract"] == full.abstract
+
+
+@pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize("reload", [False, True])
+def test_competing_doi_title_is_held_before_enrichment(db, complete, reload):
+    import json
+    from search.bounded_expander import ExpansionStats
+
+    worker = BoundedExpander(db, "")
+    first = candidate("10.9999/cloud")
+    if not complete:
+        first.year = first.abstract = None
+    worker._add_to_queue(first)
+    if reload:
+        worker._load_existing_identifiers()
+    before = db.get_expansion_queue()
+    other = candidate("https://doi.org/10.9999/CLOUD")
+    other.title = "A different planet"
+    worker._scorer = MagicMock()
+    worker._scorer.score_candidate.return_value = other
+    worker._filter = MagicMock()
+    worker._filter.should_queue.return_value = True, "accepted"
+    stats = ExpansionStats()
+    for _ in range(2):
+        worker._process_candidate(vars(other), stats)
+    assert stats.errors == 2 and stats.duplicates_skipped == 0
+    assert db.get_expansion_queue() == before
+    with db.connection() as conn:
+        record, = conn.execute("SELECT offered FROM identity_conflicts").fetchall()
+    held = json.loads(record[0])
+    assert (held["title"], held["abstract"], held["year"]) == (other.title, other.abstract, other.year)
+    assert held["doi"] == other.doi
+    assert held["existing"] == before
+    assert run_queue(db) == (1, 0, 1)
+    assert not db.search_papers()
+
+
+@pytest.mark.parametrize("priority", [0.1, 0.9])
+def test_legacy_aliases_are_checked_and_completed_individually(db, priority):
+    from search.bounded_expander import ExpansionStats
+
+    full = candidate("10.9999/cloud")
+    db.add_to_expansion_queue(full.doi, full.title, priority_score=priority)
+    with db.connection() as conn:
+        conn.execute("INSERT INTO expansion_queue(doi, authors, year, abstract) VALUES (?,?,?,?)",
+                     ("doi:10.9999/CLOUD", '["Group X"]', full.year, full.abstract))
+    worker = BoundedExpander(db, "")
+    worker._load_existing_identifiers()
+    worker._scorer = MagicMock()
+    worker._scorer.score_candidate.return_value = full
+    worker._filter = MagicMock()
+    worker._filter.should_queue.return_value = True, "accepted"
+    stats = ExpansionStats()
+    for _ in range(2):
+        worker._process_candidate(vars(full), stats)
+    assert stats.scored == stats.duplicates_skipped == 1
+    rows = db.get_expansion_queue()
+    assert len(rows) == 2
+    for row in rows:
+        for field in ("title", "authors", "year", "abstract"):
+            assert row[field] == getattr(full, field)
+    assert run_queue(db) == (2, 1, 0)
+    paper, = db.search_papers()
+    assert paper["abstract"] == full.abstract
+
+
+@pytest.mark.parametrize("title", [None, "Cloud paths"])
+@pytest.mark.parametrize("author,year,held", [
+    ("Group X", 2023, False), ("Group X", 2025, False),
+    ("Group X", 2022, True), ("Group Y", 2024, True),
+])
+@pytest.mark.parametrize("new_text", [None, "Short summary"])
+def test_legacy_offer_evidence(db, title, author, year, held, new_text):
+    old = candidate("10.9999/legacy")
+    db.add_to_expansion_queue(old.doi, title, "seed-a", authors=[author], year=year,
+                              abstract="Old summary")
+    before = db.get_expansion_queue()
+    result = db.add_to_expansion_queue("doi:10.9999/LEGACY", old.title, "seed-b",
+                                       authors=old.authors, year=old.year, abstract=new_text)
+    if held:
+        assert result == "conflict" and db.get_expansion_queue() == before
+        assert run_queue(db) == (1, 0, 1)
+        with db.connection() as conn:
+            offer = json.loads(conn.execute("SELECT offered FROM identity_conflicts").fetchone()[0])
+        assert offer["existing"] == before and offer["abstract"] == new_text
+    else:
+        assert result == "repeat"
+        row, = db.get_expansion_queue()
+        if not title:
+            assert row["year"] == old.year and row["title"] == old.title
+            assert row["abstract"] == (new_text or "Old summary")
+        with db.connection() as conn:
+            evidence = conn.execute("SELECT * FROM queue_offer_evidence ORDER BY id").fetchall()
+        assert [(e["source"], json.loads(e["payload"])["abstract"]) for e in evidence] == [
+            ("seed-a", "Old summary"), ("seed-b", new_text)]
+        assert evidence[0]["seen_at"]
+        assert run_queue(db) == (1, 1, 0)
+
+
+def test_existing_doi_cannot_take_fields_from_different_title(db):
+    original = candidate("10.9999/cloud")
+    pid = db.add_paper(dict(doi=original.doi, title="New star"))
+    BoundedExpander(db, "")._add_to_queue(original)
+    assert run_queue(db) == (1, 0, 0)
+    paper = db.get_paper(pid)
+    assert paper["title"] == "New star" and not paper["abstract"] and not paper["year"]
+    with db.connection() as conn:
+        offer = json.loads(conn.execute("SELECT offered FROM identity_conflicts").fetchone()[0])
+    assert offer["title"] == original.title and offer["abstract"] == original.abstract
+
+
+def test_other_queue_consumers_respect_open_holds(db):
+    from ingest.abstract_fetcher import AbstractFetcher
+    from search.citation_network import ExpansionManager
+
+    item = candidate("10.9999/cloud")
+    db.add_to_expansion_queue(item.doi, item.title)
+    db.add_to_expansion_queue(item.doi, "New star")
+    for cls, method in ((ExpansionManager, "import_from_queue"), (AbstractFetcher, "fetch_from_queue")):
+        worker = cls.__new__(cls)
+        worker.db = db
+        worker.resolver = MagicMock()
+        worker.stats = dict(processed=0, errors=0, not_found=0)
+        getattr(worker, method)()
+        worker.resolver.resolve.assert_not_called()
+        assert len(db.get_expansion_queue()) == 1
+    assert not db.search_papers()

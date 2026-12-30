@@ -1,6 +1,65 @@
 """Shared expansion queue keys and promotion into the paper catalog."""
 
 import hashlib
+from itertools import combinations
+
+from core.paper_identity import (
+    _author, first_author_surname, normalize_doi, normalize_title, supplied,
+)
+
+
+FIELDS = ("title", "authors", "year", "abstract")
+
+
+def _value(field, value):
+    text = " ".join(str(value).casefold().split())
+    if field == "title":
+        return normalize_title(value) or text
+    return text
+
+
+def incompatible(left, right):
+    """Compare supplied identity evidence. Abstract variants are not DOI conflicts."""
+    shared = {k for k in FIELDS if supplied(k, left.get(k)) and supplied(k, right.get(k))}
+    if not left.get("doi") or str(left["doi"]).startswith("title:"):
+        return any(_value(k, left[k]) != _value(k, right[k]) for k in shared)
+    if "title" in shared and _value("title", left["title"]) != _value("title", right["title"]):
+        return True
+    if "year" in shared:
+        try:
+            if abs(int(left["year"]) - int(right["year"])) > 1:
+                return True
+        except (ValueError, TypeError):
+            if str(left["year"]) != str(right["year"]):
+                return True
+    if "authors" in shared:
+        names = [_author(row["authors"]) for row in (left, right)]
+        if all(names):
+            a, b = (first_author_surname(n) or n.casefold().strip() for n in names)
+            return a != b
+    return False
+
+
+def competing(rows):
+    return any(incompatible(a, b) for a, b in combinations(rows, 2))
+
+
+def remember_offer(conn, key, offer, now):
+    """Preserve the original observation, including an unknown legacy source."""
+    import json
+
+    source = offer.get("discovered_from") or offer.get("discovery_type") or "unknown"
+    seen_at = offer.get("updated_at") or offer.get("created_at") or now
+    conn.execute("""INSERT INTO queue_offer_evidence(queue_key,payload,source,seen_at)
+                    VALUES (?,?,?,?) ON CONFLICT(queue_key,payload,source) DO NOTHING""",
+                 (key, json.dumps(offer, sort_keys=True, default=str), source, seen_at))
+
+
+def doi_rows(conn, key, *, pending_only=False):
+    conn.create_function("normalized_doi", 1, normalize_doi, deterministic=True)
+    pending = "status='pending' AND " if pending_only else ""
+    return conn.execute("SELECT * FROM expansion_queue WHERE " + pending +
+                        "normalized_doi(doi)=? ORDER BY id", (normalize_doi(key),)).fetchall()
 
 
 def queue_key_from_title(title: str) -> str:
@@ -17,6 +76,8 @@ def process_queue_item(db, item: dict, *, source: str) -> bool:
         raise ValueError("Queue item requires a key and a title")
 
     title_key = key.startswith("title:")
+    if not title_key and db.queue_identity_held(item):
+        raise ValueError("Discovery identity requires review")
     paper = {
         "doi": None if title_key else key,
         "title": item["title"],
