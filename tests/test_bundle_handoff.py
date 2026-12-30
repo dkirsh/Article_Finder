@@ -453,3 +453,60 @@ def test_reviewed_files_are_bound_until_publication(selected, tmp_path, target):
         peer.write_bytes(blank_pdf())
     current = db.get_paper(pid)
     assert prepare_papers_for_ae(db, [current], tmp_path / "jobs")["bundled"] == 0
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("override", [False, True])
+def test_batch_requires_current_source(selected, tmp_path, monkeypatch, capsys, workers, held, override):
+    from eater_interface.invoker import BatchInvoker, InvocationResult
+
+    db, paper = selected
+    folder = tmp_path / "jobs"
+    assert publish("pipeline", db, paper, folder, monkeypatch, capsys) == 1
+    path, = folder.iterdir()
+    pid = paper["paper_id"]
+    if held:
+        db.decide_duplicate(pid, "same", "test", "confirmed", expected_evidence=db.duplicate_evidence(pid))
+    calls = []
+
+    def invoke(*args):
+        calls.append(args)
+        return InvocationResult(True, pid, "SUCCESS", None, None, 0, 0.0)
+
+    from eater_interface.invoker import EaterInvoker
+
+    class Alternate(EaterInvoker):
+        def invoke(self, *args, **kwargs):
+            return invoke(*args)
+
+    stub = Alternate(output_base_dir=tmp_path / "out") if override else SimpleNamespace(invoke=invoke)
+    for source in (None, database.Database(tmp_path / "empty.db"), db):
+        result = BatchInvoker(stub, max_workers=workers, database=source).process_bundles([path])
+        expected = int(source is db and not held)
+        assert result["success"] == expected
+        assert result["failed"] == 1 - expected
+        assert len(calls) == expected
+
+
+def test_direct_invoker_requires_current_source(selected, tmp_path, monkeypatch, capsys):
+    from eater_interface import invoker
+
+    db, paper = selected
+    folder = tmp_path / "jobs"
+    assert publish("pipeline", db, paper, folder, monkeypatch, capsys) == 1
+    path, = folder.iterdir()
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=1, stdout="", stderr="offline")
+
+    monkeypatch.setattr(invoker.subprocess, "run", record)
+    cli = invoker.EaterInvoker(output_base_dir=tmp_path / "output")
+    assert not cli.invoke(path).success
+    assert not calls
+    cli.invoke(path, database=db)
+    assert len(calls) == 1
+    assert not cli.invoke(path, database=db).success
+    assert len(calls) == 1

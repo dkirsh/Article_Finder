@@ -4,6 +4,7 @@ Article Finder v3 - Article Eater Invoker
 Manages invocation of Article Eater CLI and job processing
 """
 
+import sqlite3
 import subprocess
 import json
 import shutil
@@ -146,40 +147,16 @@ class EaterInvoker:
         job_bundle_path: Path,
         profile: Optional[EaterProfile] = None,
         hitl: Optional[HITLMode] = None,
-        output_dir: Optional[Path] = None
+        output_dir: Optional[Path] = None,
+        *,
+        database=None,
     ) -> InvocationResult:
-        """
-        Invoke Article Eater on a single job bundle.
-        
-        Args:
-            job_bundle_path: Path to the job bundle directory
-            profile: Processing profile (fast/standard/deep)
-            hitl: HITL mode (off/auto/required)
-            output_dir: Custom output directory
-            
-        Returns:
-            InvocationResult with status and paths
-        """
-        job_bundle_path = Path(job_bundle_path)
-        
-        # Validate job bundle
-        paper_json = job_bundle_path / "paper.json"
-        if not paper_json.exists():
-            return InvocationResult(
-                success=False,
-                paper_id="unknown",
-                status=None,
-                output_path=None,
-                error_message=f"Invalid job bundle: {job_bundle_path}",
-                exit_code=-1,
-                duration_seconds=0.0
-            )
-        
-        # Read paper_id
-        with open(paper_json) as f:
-            paper_meta = json.load(f)
-        paper_id = paper_meta.get('paper_id', 'unknown')
-        
+        """Reserve a currently eligible queued job before calling the CLI."""
+        path = Path(job_bundle_path)
+        return _dispatch(database, path, lambda pid: self._run_command(
+            pid, path, profile, hitl, output_dir))
+
+    def _run_command(self, paper_id, job_bundle_path, profile, hitl, output_dir):
         # Create output directory
         if output_dir is None:
             timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
@@ -264,6 +241,23 @@ class EaterInvoker:
             )
 
 
+def _dispatch(database, path, launch):
+    """All dispatches, including custom invokers, require a current Finder row."""
+    paper_id = "unknown"
+    try:
+        if database is None:
+            raise ValueError("Finder database required for dispatch")
+        with (path / "paper.json").open(encoding="utf-8") as stream:
+            paper_id = json.load(stream)["paper_id"]
+        selected = database.get_paper(paper_id)
+        if not selected or selected["status"] != "queued_for_eater":
+            raise ValueError("job is no longer ready")
+        _advance_job(database, selected, "sent_to_eater", "eater_running", bundle=path)
+    except (ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
+        return InvocationResult(False, paper_id, None, None, str(exc), -1, 0.0)
+    return launch(paper_id)
+
+
 class BatchInvoker:
     """
     Process multiple job bundles with Article Eater.
@@ -282,7 +276,7 @@ class BatchInvoker:
         Args:
             invoker: EaterInvoker instance
             max_workers: Maximum parallel workers (1 = sequential)
-            database: Optional Database instance for status updates
+            database: Finder database required to dispatch
         """
         self.invoker = invoker
         self.max_workers = max_workers
@@ -336,25 +330,15 @@ class BatchInvoker:
     ) -> InvocationResult:
         """Process a single bundle and update database."""
         
-        if self.database:
-            paper_id = "unknown"
-            try:
-                with (bundle_path / "paper.json").open(encoding="utf-8") as stream:
-                    paper_id = json.load(stream)["paper_id"]
-                selected = self.database.get_paper(paper_id)
-                if not selected or selected["status"] != "queued_for_eater":
-                    raise ValueError("job is no longer ready")
-                # Commit both transitions at dispatch, never while collecting a batch.
-                _advance_job(
-                    self.database, selected, "sent_to_eater", "eater_running",
-                    bundle=bundle_path,
-                )
-            except (ValueError, KeyError, TypeError, OSError) as exc:
-                return InvocationResult(False, paper_id, None, None, str(exc), -1, 0.0)
+        def launch(paper_id):
+            # Even an overridden invoke method must pass the same reservation.
+            invoke = self.invoker.invoke
+            if getattr(invoke, "__func__", None) is EaterInvoker.invoke:
+                return self.invoker._run_command(paper_id, bundle_path, profile, hitl, None)
+            return invoke(bundle_path, profile, hitl)
 
-        # Invoke Article Eater
-        result = self.invoker.invoke(bundle_path, profile, hitl)
-        
+        result = _dispatch(self.database, Path(bundle_path), launch)
+
         # Update database with result
         if self.database and result.output_path:
             try:
@@ -386,7 +370,10 @@ class BatchInvoker:
                 except queue.Empty:
                     break
                 
-                result = self._process_single(bundle_path, profile, hitl)
+                try:
+                    result = self._process_single(bundle_path, profile, hitl)
+                except Exception as exc:
+                    result = InvocationResult(False, "unknown", None, None, str(exc), -1, 0.0)
                 result_queue.put(result)
                 work_queue.task_done()
         
