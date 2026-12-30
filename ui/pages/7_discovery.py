@@ -109,6 +109,9 @@ with tab2:
             score = item.get('relevance_score', item.get('priority_score', 0)) or 0
             title = item.get('title', 'Unknown')[:60]
             doi = item.get('doi', 'no-doi')
+            if (doi or "").startswith("title:"):
+                st.caption("Already cataloged. Needs title-based metadata review.")
+                continue
             
             col1, col2, col3 = st.columns([0.7, 0.15, 0.15])
             with col1:
@@ -120,7 +123,6 @@ with tab2:
                 if st.button("Add", key=f"add_{doi}"):
                     # Add to corpus
                     paper = {
-                        'paper_id': f"doi:{doi}",
                         'doi': doi,
                         'title': item.get('title'),
                         'authors': item.get('authors', []),
@@ -128,7 +130,7 @@ with tab2:
                         'source': 'expansion_queue',
                         'triage_decision': 'needs_review'
                     }
-                    db.add_paper(paper)
+                    db.save_paper(paper)
                     db.update_expansion_queue_status(doi, 'processed')
                     st.rerun()
         
@@ -144,10 +146,11 @@ with tab2:
             if st.button("Accept all above threshold"):
                 accepted = 0
                 for item in queue:
+                    if (item.get("doi") or "").startswith("title:"):
+                        continue
                     score = item.get('relevance_score', item.get('priority_score', 0)) or 0
                     if score >= min_score:
                         paper = {
-                            'paper_id': f"doi:{item.get('doi')}",
                             'doi': item.get('doi'),
                             'title': item.get('title'),
                             'authors': item.get('authors', []),
@@ -155,9 +158,9 @@ with tab2:
                             'source': 'expansion_queue',
                             'triage_decision': 'needs_review'
                         }
-                        db.add_paper(paper)
+                        saved = db.save_paper(paper)
                         db.update_expansion_queue_status(item.get('doi'), 'processed')
-                        accepted += 1
+                        accepted += int(saved['created'])
                 st.success(f"Accepted {accepted} papers")
                 st.rerun()
     else:

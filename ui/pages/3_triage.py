@@ -139,10 +139,10 @@ def main():
                 if st.button("Clear Approved Queue"):
                     if st.session_state.get('confirm_clear'):
                         for paper in send_papers:
-                            paper['status'] = 'candidate'
-                            paper['triage_decision'] = None
-                            paper['triage_score'] = None
-                            db.add_paper(paper)
+                            db.update_paper_fields(
+                                paper['paper_id'], {'status': 'candidate'},
+                                clear={'triage_decision', 'triage_score'},
+                            )
                         st.success("Queue cleared!")
                         st.session_state.confirm_clear = False
                         st.rerun()
@@ -295,10 +295,8 @@ def render_paper_card(db, paper, action_options, show_actions=True):
                     button_type = 'primary' if action == 'send_to_eater' else 'secondary'
                     
                     if st.button(button_label, key=f"{action}_{paper_id}", type=button_type):
-                        paper['status'] = action if action in ['reject'] else 'queued_for_eater' if action == 'send_to_eater' else action
-                        paper['triage_decision'] = action
-                        paper['updated_at'] = datetime.utcnow().isoformat()
-                        db.add_paper(paper)
+                        status = 'queued_for_eater' if action == 'send_to_eater' else action
+                        db.update_paper_fields(paper_id, {'status': status, 'triage_decision': action})
                         st.rerun()
         
         # Abstract preview

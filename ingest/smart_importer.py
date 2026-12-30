@@ -522,7 +522,6 @@ class SmartImporter:
         if doi:
             self.stats['dois_found'] += 1
             paper['doi'] = doi
-            paper['paper_id'] = f"doi:{doi}"
             
             # Resolve DOI for full metadata
             if resolve_dois and self.resolver:
@@ -570,7 +569,6 @@ class SmartImporter:
                     paper['venue'] = parsed.venue
                 if not paper.get('doi') and parsed.doi:
                     paper['doi'] = parsed.doi
-                    paper['paper_id'] = f"doi:{parsed.doi}"
                     self.stats['dois_found'] += 1
         
         # CrossRef lookup if still missing DOI
@@ -581,10 +579,6 @@ class SmartImporter:
                 if crossref_result:
                     paper.update(crossref_result)
                     self.stats['crossref_matches'] += 1
-        
-        # Generate paper_id if still missing
-        if not paper.get('paper_id'):
-            paper['paper_id'] = self._generate_paper_id(paper, row)
         
         # Skip if no usable data
         if not paper.get('title') and not paper.get('doi'):
@@ -622,20 +616,11 @@ class SmartImporter:
         
         # Store in database
         if self.db:
-            existing = None
-            if paper.get('doi'):
-                existing = self.db.get_paper_by_doi(paper['doi'])
-            
-            if existing:
-                # Update existing
-                for key, value in paper.items():
-                    if value and not existing.get(key):
-                        existing[key] = value
-                self.db.add_paper(existing)
-                self.stats['papers_updated'] += 1
-            else:
-                self.db.add_paper(paper)
-                self.stats['papers_created'] += 1
+            # The resolver also returns service-specific fields and a synthetic ID.
+            fields = ('doi', 'title', 'authors', 'year', 'venue', 'publisher', 'abstract',
+                      'url', 'source', 'status', 'retrieved_at')
+            saved = self.db.save_paper({k: paper[k] for k in fields if k in paper})
+            self.stats['papers_created' if saved['created'] else 'papers_updated'] += 1
         else:
             # Just count
             self.stats['papers_created'] += 1

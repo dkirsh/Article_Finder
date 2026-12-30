@@ -14,6 +14,7 @@ from dataclasses import dataclass, asdict
 import logging
 
 from core.database import Database, get_database
+from core.paper_identity import duplicate_hold_reason
 from triage.classifier import HierarchicalClassifier, TriageFilter
 from triage.question_relevance import QuestionAwareTriageGate, build_question_adjudicator
 from triage.registry_sink import AEUnifiedRegistrySink
@@ -235,19 +236,15 @@ class ArticleFinderPipeline:
         
         for paper in papers:
             try:
-                # Check for duplicates by DOI
-                if paper.get('doi'):
-                    existing = self.db.get_paper_by_doi(paper['doi'])
-                    if existing:
-                        duplicates += 1
-                        continue
-                
-                paper['source'] = source
-                paper['retrieved_at'] = datetime.utcnow().isoformat()
-                
-                self.db.add_paper(paper)
-                added += 1
-                
+                offer = dict(paper, source=source, retrieved_at=datetime.utcnow().isoformat())
+                if not str(offer.get('paper_id')).startswith(('candidate:', 'zotero:')):
+                    offer.pop('paper_id', None)
+                saved = self.db.save_paper(offer)
+                if saved['created']:
+                    added += 1
+                else:
+                    duplicates += 1
+
             except Exception as e:
                 errors.append({'paper': paper.get('title', 'unknown'), 'error': str(e)})
         
@@ -340,7 +337,8 @@ class ArticleFinderPipeline:
             papers = [p for p in papers if p]
         else:
             papers = self.db.get_papers_by_status(status_filter)
-        
+
+        papers = [p for p in papers if not duplicate_hold_reason(p)]
         if limit:
             papers = papers[:limit]
 

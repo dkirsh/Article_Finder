@@ -8,6 +8,7 @@ canonical `papers` table. This is deliberately smaller than AF's corpus schema.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 import sqlite3
 from pathlib import Path
@@ -209,7 +210,7 @@ class CandidateBuffer:
             action = "inserted"
             if doi:
                 existing = conn.execute(
-                    "SELECT reference_id, discovered_via FROM candidate_references "
+                    "SELECT reference_id, discovered_via, title_normalized FROM candidate_references "
                     "WHERE doi = ?",
                     (doi,),
                 ).fetchone()
@@ -234,6 +235,15 @@ class CandidateBuffer:
                         break
 
             if existing is not None:
+                if action == "dedup_doi" and title_norm and title_norm != existing["title_normalized"]:
+                    # Keep the contradictory offer for the canonical save path.
+                    self.log_transition(
+                        conn, reference_id=existing["reference_id"], from_stage="metadata_only",
+                        to_stage="metadata_only", agent="candidate_buffer", outcome="identity_offer",
+                        notes=json.dumps({"doi": doi, "title": title_raw,
+                                          "year": candidate.get("year") or candidate.get("publication_year"),
+                                          "venue": candidate.get("venue") or candidate.get("journal"),
+                                          "abstract": candidate.get("abstract")}, sort_keys=True))
                 provenance = existing["discovered_via"] or ""
                 channels = [c for c in provenance.split(",") if c]
                 if discovered_via not in channels:
@@ -410,4 +420,12 @@ class CandidateBuffer:
                 "ORDER BY local_heuristic_voi DESC, created_at ASC",
                 decisions,
             ).fetchall()
-            return [dict(row) for row in rows]
+            records = [dict(row) for row in rows]
+            by_id = {r["reference_id"]: r for r in records}
+            for event in conn.execute(
+                    "SELECT DISTINCT reference_id, notes FROM candidate_lifecycle "
+                    "WHERE agent='candidate_buffer' AND outcome='identity_offer'"):
+                if event["reference_id"] in by_id:
+                    row = by_id[event["reference_id"]]
+                    row.setdefault("identity_offers", []).append(json.loads(event["notes"]))
+            return records

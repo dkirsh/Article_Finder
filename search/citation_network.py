@@ -113,10 +113,9 @@ class CitationFetcher:
                 cited_year=cited_year,
                 discovered_via='openalex'
             )
-        else:
-            # cited_doi cites source_paper_id
-            # We need to add the reverse link
-            citing_paper_id = f"doi:{cited_doi}"
+        elif existing:
+            # Link only a known row. An unknown citing work enters the queue below.
+            citing_paper_id = cited_paper_id
             self.db.add_citation(
                 source_paper_id=citing_paper_id,
                 cited_doi=self.db.get_paper(source_paper_id).get('doi'),
@@ -249,7 +248,6 @@ class ExpansionManager:
                 if metadata:
                     # Create paper record
                     paper = {
-                        'paper_id': f"doi:{item['doi']}",
                         'doi': item['doi'],
                         'title': metadata.get('title', item.get('title', 'Unknown')),
                         'authors': metadata.get('authors', []),
@@ -264,7 +262,7 @@ class ExpansionManager:
                         'retrieved_at': datetime.utcnow().isoformat()
                     }
                     
-                    self.db.add_paper(paper)
+                    saved = self.db.save_paper(paper)
                     
                     # Update queue status
                     with self.db.connection() as conn:
@@ -273,7 +271,7 @@ class ExpansionManager:
                             (item['doi'],)
                         )
                     
-                    stats['imported'] += 1
+                    stats['imported'] += int(saved['created'])
                 else:
                     # Mark as not found
                     with self.db.connection() as conn:

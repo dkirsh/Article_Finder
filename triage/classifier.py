@@ -534,18 +534,13 @@ class TriageFilter:
                 if score >= 0.3:  # Only store meaningful scores
                     self.db.set_paper_facet_score(paper_id, node_id, score, 'embedding')
             
-            # Update paper with triage info
-            paper = self.db.get_paper(paper_id)
-            if paper:
-                paper['triage_score'] = result.domain_score
-                paper['triage_decision'] = result.triage_decision
-                paper['triage_reasons'] = result.triage_reasons
-                
-                # Convert top_nodes to facet_scores for AE
-                paper['facet_scores'] = {n: s for n, s in result.top_nodes}
-                
-                self.db.add_paper(paper)
-        
+            if self.db.get_paper(paper_id):
+                self.db.update_paper_fields(paper_id, {
+                    'triage_score': result.domain_score,
+                    'triage_decision': result.triage_decision,
+                    'triage_reasons': result.triage_reasons,
+                })
+
         return result
     
     def triage_batch(

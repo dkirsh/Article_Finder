@@ -13,6 +13,7 @@ from contextlib import contextmanager
 
 from core.ae_corpus_dedupe import build_paper_dedupe_fields
 from core.schema_registry import apply_pending_schema_migrations
+from core.paper_identity import IdentityConflict, normalize_doi, normalize_title, resolve_local, supplied
 
 # Default database path
 DEFAULT_DB_PATH = Path(__file__).parent.parent / "data" / "article_finder.db"
@@ -33,6 +34,8 @@ def get_schema_sql() -> str:
     CREATE TABLE IF NOT EXISTS papers (
         paper_id TEXT PRIMARY KEY,              -- doi:10.xxx or sha256:xxx fallback
         doi TEXT UNIQUE,
+        possible_duplicate TEXT,
+        duplicate_check_pending INTEGER NOT NULL DEFAULT 0,
         title TEXT NOT NULL,
         authors TEXT,                           -- JSON array
         year INTEGER,
@@ -356,6 +359,10 @@ STATUS_TRANSITIONS = {
 }
 
 
+def _clean_text(value):
+    return " ".join(str(value).casefold().split())
+
+
 class Database:
     """Article Finder database operations."""
     
@@ -395,41 +402,123 @@ class Database:
     # PAPER OPERATIONS
     # ================================================================
     
-    def add_paper(self, paper: Dict[str, Any]) -> str:
-        """Add a paper to the database."""
+    def add_paper(self, paper: Dict[str, Any], *, clear=()) -> str:
+        """Preserve the stable AF row and its children. Return the resolved ID."""
+        # Older callers send a bare ID and a small non-identity change.
+        edit = bool(clear or (paper.get("paper_id") and
+                    not any(supplied(k, paper.get(k)) for k in
+                            ("title", "authors", "year", "doi", "pdf_sha256"))))
+        result = self._save(paper, edit=edit, clear=clear)
+        return result["paper_id"]
+
+    def save_paper(self, paper: Dict[str, Any]) -> Dict[str, Any]:
+        """A discovery may supply an ID, but never authorizes replacing a value."""
+        return self._save(paper, edit=False)
+
+    def update_paper_fields(self, paper_id, changes, *, clear=(), expected=None):
+        """Apply only the named fields of a known row. Never insert on this path."""
+        if not paper_id or "paper_id" in changes:
+            raise ValueError("pass the known paper_id separately")
+        return self._save(dict(changes, paper_id=paper_id), edit=True, clear=clear, expected=expected)
+
+    @staticmethod
+    def _remember_conflict(conn, paper, reason):
+        # A retry of the same discovery carries a fresh retrieval timestamp.
+        payload = {k: v for k, v in paper.items()
+                   if k not in {"retrieved_at", "updated_at", "created_at"}}
+        offered = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+        conn.execute("""INSERT INTO identity_conflicts(offered,reason) VALUES (?,?)
+                        ON CONFLICT(offered,reason) DO NOTHING""", (offered, reason))
+
+    def _save(self, paper, *, edit, clear=(), expected=None):
+        try:
+            return self._write_paper(paper, edit=edit, clear=clear, expected=expected)
+        except IdentityConflict as exc:
+            # Record the offer after the failed transaction has rolled back.
+            with self.connection() as conn:
+                self._remember_conflict(conn, paper, str(exc))
+            raise
+
+    def _write_paper(self, paper, *, edit, clear, expected):
+        clear = set(clear)
+        if not clear <= {"triage_decision", "triage_score", "ae_warnings"}:
+            raise ValueError("unsupported explicit clear")
+        if clear and not paper.get("paper_id"):
+            raise ValueError("a clear needs an existing paper_id")
         with self.connection() as conn:
-            # Generate paper_id if not provided
-            if 'paper_id' not in paper:
-                if paper.get('doi'):
-                    paper['paper_id'] = f"doi:{paper['doi']}"
-                else:
-                    import hashlib
-                    title_hash = hashlib.sha256(paper['title'].encode()).hexdigest()[:12]
-                    paper['paper_id'] = f"sha256:{title_hash}"
-            
-            # Serialize JSON fields
-            for field in ['authors', 'triage_reasons', 'ae_warnings', 'tags']:
-                if field in paper and isinstance(paper[field], (list, dict)):
-                    paper[field] = json.dumps(paper[field])
-            
-            paper['updated_at'] = utc_now_iso()
-            paper.update(
-                build_paper_dedupe_fields(
-                    paper,
-                    deduped_at=paper['updated_at'],
-                )
-            )
-            
-            columns = ', '.join(paper.keys())
-            placeholders = ', '.join(['?' for _ in paper])
-            
-            conn.execute(
-                f"INSERT OR REPLACE INTO papers ({columns}) VALUES ({placeholders})",
-                list(paper.values())
-            )
-            
-            return paper['paper_id']
-    
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(papers)")}
+            unknown = set(paper) - columns - {"discovery_metadata"}
+            if unknown:
+                raise ValueError("unknown paper fields " + repr(sorted(unknown)))
+            changes = {k: v for k, v in paper.items()
+                       if supplied(k, v) and not k.startswith("ae_corpus_")
+                       and k not in {"duplicate_check_pending", "possible_duplicate",
+                                     "duplicate_decision", "discovery_metadata"}}
+            if edit and not conn.execute("SELECT 1 FROM papers WHERE paper_id=?",
+                                         (paper.get("paper_id"),)).fetchone():
+                raise ValueError("unknown paper_id")
+            pid, old, related = resolve_local(conn, changes)
+            if edit and pid != paper["paper_id"]:
+                raise IdentityConflict("edit would change the target identity")
+            if expected is not None:
+                # Compare against the original snapshot under the write lock.
+                current = self._row_to_dict(old)
+                if any(k not in current or current[k] != v for k, v in expected.items()):
+                    return None
+            if old and not edit:
+                if (old.get("pdf_path") and changes.get("pdf_path") and
+                        old["pdf_path"] != changes["pdf_path"]):
+                    # A path and its fingerprint must refer to the same file.
+                    for key in ("pdf_path", "pdf_sha256", "pdf_bytes"):
+                        changes.pop(key, None)
+                for name in ("title", "year", "venue", "abstract"):
+                    if name in changes and supplied(name, old.get(name)):
+                        clean = normalize_title if name == "title" else _clean_text
+                        if clean(changes[name]) != clean(old[name]):
+                            self._remember_conflict(conn, paper, "field_differs")
+                            break
+                changes = {k: v for k, v in changes.items() if not supplied(k, old.get(k))}
+            if clear and (not old or pid != paper["paper_id"]):
+                raise ValueError("a clear must target the existing record")
+            changes.pop("paper_id", None)
+            if old:
+                changes.pop("created_at", None)
+                if old["doi"] and old["doi"].strip():
+                    changes.pop("doi", None)  # retain original spelling
+            if related:
+                changes["possible_duplicate"] = related
+            for key in ("authors", "triage_reasons", "ae_warnings", "tags"):
+                if isinstance(changes.get(key), (list, dict)):
+                    changes[key] = json.dumps(changes[key])
+            for key in clear:
+                changes[key] = "[]" if key == "ae_warnings" else None
+            changes["updated_at"] = utc_now_iso()
+            try:
+                overlap = build_paper_dedupe_fields(
+                    {**old, **changes, "paper_id": pid}, deduped_at=changes["updated_at"])
+            except (OSError, sqlite3.OperationalError) as exc:
+                if isinstance(exc, sqlite3.OperationalError) and not any(
+                    msg in str(exc).lower() for msg in
+                    ("unable to open database", "database is locked", "no such table")
+                ):
+                    raise
+                # A previous match is historical only until a successful recheck.
+                changes["duplicate_check_pending"] = 1
+            else:
+                changes.update(overlap)
+                changes["duplicate_check_pending"] = 0
+            if old:
+                assignments = ", ".join(f'"{k}"=?' for k in changes)
+                conn.execute(f"UPDATE papers SET {assignments} WHERE paper_id=?",
+                             [*changes.values(), pid])
+            else:
+                names = ", ".join(f'"{k}"' for k in changes)
+                params = ", ".join("?" for _ in changes)
+                conn.execute(f"INSERT INTO papers (paper_id, {names}) VALUES (?, {params})",
+                             [pid, *changes.values()])
+        return {"paper_id": pid, "created": not bool(old)}
+
     def get_paper(self, paper_id: str) -> Optional[Dict]:
         """Get a paper by ID."""
         with self.connection() as conn:
@@ -442,16 +531,33 @@ class Database:
             return None
     
     def get_paper_by_doi(self, doi: str) -> Optional[Dict]:
-        """Get a paper by DOI."""
-        with self.connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM papers WHERE doi = ?", (doi,)
-            ).fetchone()
-            
-            if row:
-                return self._row_to_dict(row)
+        """Use the same normalizer for legacy spellings and refuse ambiguity."""
+        key = normalize_doi(doi)
+        if not key:
             return None
-    
+        with self.connection() as conn:
+            conn.create_function("normalized_doi", 1, normalize_doi, deterministic=True)
+            rows = conn.execute(
+                "SELECT * FROM papers WHERE doi IS NOT NULL AND normalized_doi(doi)=? LIMIT 2",
+                (key,)).fetchall()
+            if len(rows) > 1:
+                raise IdentityConflict("ambiguous DOI lookup")
+            return self._row_to_dict(rows[0]) if rows else None
+
+    def decide_duplicate(self, paper_id, verdict, decided_by, reason):
+        if verdict not in ("same", "distinct") or not all(
+                isinstance(v, str) and v.strip() for v in (reason, decided_by)):
+            raise ValueError("a duplicate decision requires a verdict, reviewer and reason")
+        with self.connection() as conn:
+            cursor = conn.execute("UPDATE papers SET duplicate_decision=?, updated_at=? WHERE paper_id=?",
+                                  (verdict, utc_now_iso(), paper_id))
+            if not cursor.rowcount:
+                raise ValueError("unknown paper_id")
+            conn.execute("""INSERT INTO human_decisions
+                            (paper_id,question,verdict,decided_by,reason)
+                            VALUES (?, 'duplicate', ?, ?, ?)""",
+                         (paper_id, verdict, decided_by, reason))
+
     def update_paper_status(self, paper_id: str, new_status: str) -> bool:
         """Update paper status with state machine validation."""
         paper = self.get_paper(paper_id)
@@ -790,7 +896,7 @@ class Database:
         doi: str,
         title: Optional[str] = None,
         discovered_from: Optional[str] = None,
-        priority_score: float = 0.5
+        priority_score: float = 0.5, *, authors=None, year=None
     ) -> None:
         """Add a paper to the expansion queue."""
         with self.connection() as conn:
@@ -812,9 +918,10 @@ class Database:
             else:
                 conn.execute(
                     """INSERT INTO expansion_queue 
-                       (doi, title, discovered_from, priority_score)
-                       VALUES (?, ?, ?, ?)""",
-                    (doi, title, discovered_from, priority_score)
+                       (doi, title, discovered_from, priority_score, authors, year)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (doi, title, discovered_from, priority_score,
+                     json.dumps(authors) if isinstance(authors, list) else authors, year)
                 )
     
     def get_expansion_queue(self, status: str = 'pending', limit: int = 50) -> List[Dict]:

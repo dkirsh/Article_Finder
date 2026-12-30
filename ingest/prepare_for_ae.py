@@ -27,6 +27,7 @@ from typing import Dict, Any, List, Optional
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.database import Database
+from core.paper_identity import duplicate_hold_reason
 from eater_interface.handoff_contract import BatchBundleBuilder, JobBundleBuilder
 
 
@@ -59,11 +60,13 @@ def get_papers_with_pdfs(
 
         query += " ORDER BY created_at DESC"
 
-        if limit:
-            query += f" LIMIT {limit}"
-
-        rows = conn.execute(query, params).fetchall()
-        return [dict(row) for row in rows]
+        papers = []
+        for row in conn.execute(query, params):
+            if not duplicate_hold_reason(row):
+                papers.append(dict(row))
+                if limit and len(papers) >= limit:
+                    break
+        return papers
 
 
 def check_pdf_exists(paper: Dict[str, Any]) -> bool:
@@ -89,6 +92,7 @@ def prepare_papers_for_ae(
     stats = {
         'total': len(papers),
         'bundled': 0,
+        'skipped_held': 0,
         'skipped_no_pdf': 0,
         'skipped_missing_file': 0,
         'errors': 0,
@@ -107,6 +111,10 @@ def prepare_papers_for_ae(
     for i, paper in enumerate(papers):
         paper_id = paper.get('paper_id', 'unknown')
         pdf_path = paper.get('pdf_path')
+
+        if duplicate_hold_reason(paper):
+            stats['skipped_held'] += 1
+            continue
 
         # Check PDF path
         if not pdf_path:
@@ -225,6 +233,8 @@ def main():
     print(f"\n{'[DRY RUN] ' if args.dry_run else ''}Preparation Summary:")
     print(f"  Total: {stats['total']}")
     print(f"  Bundled: {stats['bundled']}")
+    if stats['skipped_held']:
+        print(f"  Skipped (duplicate hold): {stats['skipped_held']}")
     if stats['skipped_no_pdf']:
         print(f"  Skipped (no PDF path): {stats['skipped_no_pdf']}")
     if stats['skipped_missing_file']:

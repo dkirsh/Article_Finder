@@ -676,10 +676,10 @@ def main():
                             if p.get('doi'):
                                 result = resolver.resolve(p['doi'])
                                 if result and result.get('abstract'):
-                                    p['abstract'] = result['abstract']
+                                    changes = {'abstract': result['abstract']}
                                     if result.get('authors') and not p.get('authors'):
-                                        p['authors'] = result['authors']
-                                    db.add_paper(p)
+                                        changes['authors'] = result['authors']
+                                    db.update_paper_fields(p['paper_id'], changes)
                                     enriched += 1
                             progress.progress((i + 1) / min(len(papers_missing), enrich_limit))
                         

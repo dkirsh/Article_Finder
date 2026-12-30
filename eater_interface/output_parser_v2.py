@@ -680,9 +680,8 @@ class OutputImporter:
         finder_status = map_eater_status_to_finder(result.status, has_blocking)
         
         # Update paper status and AE metadata
-        paper = self.db.get_paper(result.paper_id)
-        if paper:
-            paper.update({
+        if self.db.get_paper(result.paper_id):
+            paper_update = {
                 'ae_output_path': str(bundle_path),
                 'ae_run_id': result.run_id,
                 'ae_profile': result.profile,
@@ -692,8 +691,11 @@ class OutputImporter:
                 'ae_confidence': result.quality.confidence,
                 'ae_warnings': result.quality.warnings + result.quality.blocking_issues,
                 'status': finder_status
-            })
-            self.db.add_paper(paper)
+            }
+            self.db.update_paper_fields(
+                result.paper_id, paper_update,
+                clear={"ae_warnings"} if paper_update["ae_warnings"] == [] else (),
+            )
         
         # Import claims
         claims_imported = 0

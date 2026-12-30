@@ -268,25 +268,11 @@ class BoundedExpander:
     
     def _add_to_queue(self, scored):
         """Add a scored paper to the expansion queue."""
-        from search.expansion_scorer import ScoredPaper
-        
-        queue_entry = {
-            'doi': scored.doi,
-            'title': scored.title,
-            'authors': scored.authors,
-            'year': scored.year,
-            'abstract': scored.abstract,
-            'relevance_score': scored.relevance_score,
-            'top_facets': scored.top_facets,
-            'discovered_from': scored.discovered_from,
-            'discovery_type': scored.discovery_type,
-            'discovery_depth': scored.discovery_depth,
-            'status': 'pending',
-            'queued_at': datetime.utcnow().isoformat()
-        }
-        
-        self.db.add_to_expansion_queue(queue_entry)
-    
+        self.db.add_to_expansion_queue(
+            doi=scored.doi, title=scored.title, discovered_from=scored.discovered_from,
+            priority_score=scored.relevance_score, authors=scored.authors, year=scored.year,
+        )
+
     def expand_corpus(
         self,
         limit: int = 50,

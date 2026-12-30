@@ -8,6 +8,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping
 
+from core.paper_identity import normalize_doi as identity_doi
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_AE_REPO = ROOT.parent / "Article_Eater_PostQuinean_v1_recovery"
@@ -36,13 +38,7 @@ class AECorpusRecord:
 
 
 def normalize_doi(value: str | None) -> str:
-    if not value:
-        return ""
-    out = str(value).strip().lower()
-    for prefix in ("https://doi.org/", "http://doi.org/", "doi.org/", "doi:", "DOI:"):
-        if out.startswith(prefix.lower()):
-            out = out[len(prefix):]
-    return out.strip().rstrip(").,;]")
+    return identity_doi(str(value or "")).rstrip(").,;]")
 
 
 def normalize_title(value: str | None) -> str:
@@ -70,7 +66,7 @@ def _canonical_paper_ids(papers_root: Path) -> set[str]:
 
 
 def _superseded_ids(lifecycle_db: Path) -> set[str]:
-    con = sqlite3.connect(lifecycle_db)
+    con = sqlite3.connect(lifecycle_db.resolve().as_uri() + "?mode=ro", uri=True)
     cur = con.cursor()
     cur.execute(
         """
@@ -85,7 +81,7 @@ def _superseded_ids(lifecycle_db: Path) -> set[str]:
 
 
 def _registry_rows(registry_db: Path) -> dict[str, dict[str, Any]]:
-    con = sqlite3.connect(registry_db)
+    con = sqlite3.connect(registry_db.resolve().as_uri() + "?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     rows = con.execute("SELECT paper_id, title, year, doi FROM papers").fetchall()
     con.close()
@@ -93,7 +89,7 @@ def _registry_rows(registry_db: Path) -> dict[str, dict[str, Any]]:
 
 
 def _lifecycle_title_rows(lifecycle_db: Path) -> dict[str, dict[str, Any]]:
-    con = sqlite3.connect(lifecycle_db)
+    con = sqlite3.connect(lifecycle_db.resolve().as_uri() + "?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     rows = con.execute(
         """

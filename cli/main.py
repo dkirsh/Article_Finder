@@ -1263,6 +1263,7 @@ def cmd_build_jobs(args):
     """Create Article Eater job bundles."""
     from eater_interface.handoff_contract import JobBundleBuilder
     
+    from core.paper_identity import duplicate_hold_reason
     db = get_db()
     
     output_dir = Path(args.output or get('paths.job_bundles', 'data/job_bundles'))
@@ -1278,6 +1279,11 @@ def cmd_build_jobs(args):
     built = 0
     
     for paper in papers:
+        hold = duplicate_hold_reason(paper)
+        if hold:
+            if args.verbose:
+                print(f"  Skipping {paper['paper_id']}: {hold}")
+            continue
         pdf_path = paper.get('pdf_path')
         if not pdf_path or not Path(pdf_path).exists():
             if args.verbose:

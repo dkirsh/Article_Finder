@@ -11,7 +11,6 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from typing import Optional, Dict, Any, List
-from datetime import datetime
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -131,20 +130,26 @@ class PDFDownloader:
             if not pdf_data.startswith(b'%PDF'):
                 return {'success': False, 'error': 'Downloaded file is not a PDF'}
             
-            # Save PDF
-            with open(pdf_path, 'wb') as f:
-                f.write(pdf_data)
-            
-            # Compute hash
             pdf_sha256 = hashlib.sha256(pdf_data).hexdigest()
-            
-            # Update paper record
-            paper['pdf_path'] = str(pdf_path)
-            paper['pdf_sha256'] = pdf_sha256
-            paper['pdf_bytes'] = len(pdf_data)
-            paper['updated_at'] = datetime.utcnow().isoformat()
-            self.db.add_paper(paper)
-            
+            # Create exclusively, even if another writer races the initial save.
+            for target in (pdf_path, pdf_path.with_stem(f"{safe_doi}_{pdf_sha256[:8]}")):
+                try:
+                    with target.open('xb') as stream:
+                        stream.write(pdf_data)
+                except FileExistsError:
+                    if target.read_bytes() != pdf_data:
+                        continue
+                pdf_path = target
+                break
+            else:
+                return {'success': False, 'error': 'Both PDF names contain different bytes'}
+
+            self.db.update_paper_fields(paper_id, {
+                'pdf_path': str(pdf_path),
+                'pdf_sha256': pdf_sha256,
+                'pdf_bytes': len(pdf_data),
+            })
+
             return {
                 'success': True,
                 'path': str(pdf_path),

@@ -393,12 +393,12 @@ class OutputImporter:
             'status': map_eater_status_to_finder(result.status)
         }
         
-        # Get existing paper
-        paper = self.db.get_paper(result.paper_id)
-        if paper:
-            paper.update(paper_update)
-            self.db.add_paper(paper)
-        
+        if self.db.get_paper(result.paper_id):
+            self.db.update_paper_fields(
+                result.paper_id, paper_update,
+                clear={"ae_warnings"} if result.warnings == [] else (),
+            )
+
         # Import claims
         claims_imported = 0
         for claim in parser.iter_claims():

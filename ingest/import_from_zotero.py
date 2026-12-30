@@ -28,6 +28,7 @@ from typing import Dict, Any, List, Optional
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.database import Database
+from core.paper_identity import resolve_local
 from ingest.zotero_connector import ZoteroConnector
 from triage.scorer import HierarchicalScorer
 
@@ -48,16 +49,9 @@ def import_paper(
 
     Returns dict with import status.
     """
-    paper_id = generate_paper_id(paper)
-
-    # Check if already exists
-    existing = db.get_paper(paper_id)
-    if existing:
-        return {'status': 'exists', 'paper_id': paper_id}
-
     # Build paper record
     paper_data = {
-        'paper_id': paper_id,
+        'paper_id': generate_paper_id(paper),
         'title': paper.get('title'),
         'authors': paper.get('authors'),
         'year': paper.get('year'),
@@ -92,11 +86,11 @@ def import_paper(
     paper_data = {k: v for k, v in paper_data.items() if v is not None}
 
     # Add to database
-    db.add_paper(paper_data)
+    saved = db.save_paper(paper_data)
 
     return {
-        'status': 'imported',
-        'paper_id': paper_id,
+        'status': 'imported' if saved['created'] else 'exists',
+        'paper_id': saved['paper_id'],
         'triage_decision': paper_data.get('triage_decision')
     }
 
@@ -124,18 +118,20 @@ def import_papers(
     print(f"{'[DRY RUN] ' if dry_run else ''}Importing {len(papers)} papers from Zotero...")
 
     for i, paper in enumerate(papers):
-        if dry_run:
-            paper_id = generate_paper_id(paper)
-            existing = db.get_paper(paper_id)
-            if existing:
-                stats['exists'] += 1
-            else:
-                stats['imported'] += 1
-                pdf_marker = "📄" if paper.get('pdf_exists') else "  "
-                print(f"  {pdf_marker} Would import: {paper['title'][:50]}...")
-            continue
-
         try:
+            if dry_run:
+                offer = {k: paper.get(k) for k in ('title', 'authors', 'year', 'doi')}
+                offer['paper_id'] = generate_paper_id(paper)
+                with db.connection() as conn:
+                    _, existing, _ = resolve_local(conn, offer)
+                if existing:
+                    stats['exists'] += 1
+                else:
+                    stats['imported'] += 1
+                    pdf_marker = "📄" if paper.get('pdf_exists') else "  "
+                    print(f"  {pdf_marker} Would import: {paper['title'][:50]}...")
+                continue
+
             result = import_paper(db, paper, scorer)
 
             if result['status'] == 'imported':

@@ -19,8 +19,9 @@ import hashlib
 import logging
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
-from datetime import datetime
 from dataclasses import dataclass, field
+
+from core.paper_identity import normalize_doi
 
 logger = logging.getLogger(__name__)
 
@@ -257,20 +258,9 @@ class ZoteroLocalReader:
     
     def _normalize_doi(self, doi: Optional[str]) -> Optional[str]:
         """Normalize DOI to standard format."""
-        if not doi:
-            return None
-        
-        doi = doi.strip().lower()
-        
-        # Remove URL prefixes
-        for prefix in ['https://doi.org/', 'http://doi.org/', 'http://dx.doi.org/', 'doi:']:
-            if doi.startswith(prefix):
-                doi = doi[len(prefix):]
-        
-        if doi.startswith('10.'):
-            return doi
-        return None
-    
+        key = normalize_doi(doi)
+        return key if key.startswith('10.') else None
+
     def _extract_year(self, date_str: Optional[str]) -> Optional[int]:
         """Extract year from date string."""
         if not date_str:
@@ -355,7 +345,7 @@ class ZoteroImporter:
             paper_id = paper['paper_id']
             
             if paper.get('doi'):
-                doi = paper['doi'].lower().strip()
+                doi = normalize_doi(paper['doi'])
                 self._doi_index[doi] = paper_id
             
             if paper.get('title'):
@@ -378,12 +368,10 @@ class ZoteroImporter:
         
         Returns paper_id if matched, None otherwise.
         """
-        # Try DOI match first (most reliable)
+        # A shared title cannot override a different DOI.
         if zotero_item.doi:
-            doi = zotero_item.doi.lower().strip()
-            if doi in self._doi_index:
-                return self._doi_index[doi]
-        
+            return self._doi_index.get(normalize_doi(zotero_item.doi))
+
         # Try title match
         if zotero_item.title:
             normalized = self._normalize_title(zotero_item.title)
@@ -437,7 +425,7 @@ class ZoteroImporter:
 
     def _create_paper_from_zotero(self, zotero_item: ZoteroItem, dry_run: bool = False) -> Optional[str]:
         """
-        Create a new Article Finder paper from a Zotero item.
+        Save a Zotero discovery and return its resolved Article Finder identity.
 
         Added 2026-02-11: Enables importing PDFs that don't match existing papers.
 
@@ -446,13 +434,9 @@ class ZoteroImporter:
             dry_run: If True, just log what would happen
 
         Returns:
-            The new paper_id if created, None otherwise
+            The resolved paper_id, or None on failure.
         """
-        # Generate paper_id from DOI or Zotero key
-        if zotero_item.doi:
-            paper_id = f"doi:{zotero_item.doi}"
-        else:
-            paper_id = f"zotero:{zotero_item.key}"
+        paper_id = f"zotero:{zotero_item.key}"
 
         if dry_run:
             logger.info(f"Would create new paper: {paper_id} - {zotero_item.title[:60]}...")
@@ -461,7 +445,6 @@ class ZoteroImporter:
         try:
             # Create paper record
             paper = {
-                'paper_id': paper_id,
                 'doi': zotero_item.doi,
                 'title': zotero_item.title,
                 'authors': ', '.join(zotero_item.authors) if zotero_item.authors else None,
@@ -470,19 +453,20 @@ class ZoteroImporter:
                 'source': 'zotero',
                 'ingest_method': 'zotero_import',
                 'status': 'candidate',
-                'created_at': datetime.utcnow().isoformat(),
-                'updated_at': datetime.utcnow().isoformat(),
             }
-
-            self.db.add_paper(paper)
+            if not zotero_item.doi:
+                paper['paper_id'] = paper_id
+            saved = self.db.save_paper(paper)
+            paper_id = saved['paper_id']
 
             # Add to indices for future matching
             if zotero_item.doi:
+                self._doi_index[normalize_doi(zotero_item.doi)] = paper_id
                 self._doi_index[zotero_item.doi.lower().strip()] = paper_id
             if zotero_item.title:
                 self._title_index[self._normalize_title(zotero_item.title)] = paper_id
 
-            logger.info(f"Created new paper: {paper_id}")
+            logger.info("Resolved Zotero item to %s", paper_id)
             return paper_id
 
         except Exception as e:
@@ -535,19 +519,17 @@ class ZoteroImporter:
         for zotero_item in zotero_items:
             paper_id = self._match_to_paper(zotero_item)
 
-            if not paper_id:
-                if create_new:
-                    # Create new paper from Zotero item
-                    paper_id = self._create_paper_from_zotero(zotero_item, dry_run)
-                    if paper_id:
-                        stats.matched_to_af_papers += 1  # Count as matched (newly created)
-                    else:
-                        stats.match_failures += 1
-                        continue
-                else:
+            if not paper_id and not create_new:
+                stats.match_failures += 1
+                continue
+
+            # A cached DOI match can still contain a changed title or abstract.
+            if not paper_id or (zotero_item.doi and not dry_run):
+                paper_id = self._create_paper_from_zotero(zotero_item, dry_run)
+                if not paper_id:
                     stats.match_failures += 1
                     continue
-            
+
             stats.matched_to_af_papers += 1
             
             # Get the paper record
@@ -575,14 +557,16 @@ class ZoteroImporter:
                         paper.get('title', 'unknown')
                     )
                     
-                    # Update paper record
-                    paper['pdf_path'] = str(dest_pdf)
-                    paper['pdf_sha256'] = hashlib.sha256(dest_pdf.read_bytes()).hexdigest()
-                    paper['pdf_bytes'] = dest_pdf.stat().st_size
-                    paper['pdf_source'] = 'zotero_import'
-                    paper['updated_at'] = datetime.utcnow().isoformat()
-                    self.db.add_paper(paper)
-                    
+                    saved = self.db.update_paper_fields(paper_id, {
+                        'pdf_path': str(dest_pdf),
+                        'pdf_sha256': hashlib.sha256(dest_pdf.read_bytes()).hexdigest(),
+                        'pdf_bytes': dest_pdf.stat().st_size,
+                        'pdf_source': 'zotero_import',
+                    }, expected={k: paper.get(k) for k in ('doi', 'pdf_path', 'pdf_sha256')})
+                    if saved is None:
+                        stats.errors.append(f"{paper_id}: attachment changed during copy")
+                        continue
+
                     stats.pdfs_copied += 1
                     logger.info(f"Copied: {source_pdf.name} → {dest_pdf.name}")
                     

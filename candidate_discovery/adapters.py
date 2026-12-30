@@ -13,10 +13,7 @@ def candidate_to_paper(candidate: dict[str, Any]) -> dict[str, Any]:
     """
     decision = candidate.get("triage_decision")
     doi = candidate.get("doi")
-    if doi:
-        paper_id = f"doi:{doi}"
-    else:
-        paper_id = f"candidate:{candidate['reference_id']}"
+    paper_id = None if doi else f"candidate:{candidate['reference_id']}"
 
     if decision == "ACCEPT":
         triage_decision = "send_to_eater"
@@ -85,10 +82,12 @@ def promote_candidates_to_af(
     """Promote staged candidates into AF's canonical `papers` table.
 
     Returns promoted `paper_id` values. This deliberately uses AF's existing
-    `Database.add_paper`, so AF dedupe fields and migrations remain canonical.
+    `Database.save_paper`, so AF dedupe fields and migrations remain canonical.
     """
     promoted: list[str] = []
     for row in candidate_buffer.rows_for_promotion(include_edge_cases=include_edge_cases):
         paper = candidate_to_paper(row)
-        promoted.append(af_database.add_paper(paper))
+        promoted.append(af_database.save_paper(paper)["paper_id"])
+        for offer in row.get("identity_offers", ()):
+            af_database.save_paper(offer)
     return promoted

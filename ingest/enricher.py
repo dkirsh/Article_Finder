@@ -8,7 +8,6 @@ import logging
 import time
 from pathlib import Path
 from typing import Optional, Dict, List, Any
-from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
@@ -78,52 +77,20 @@ class BatchEnricher:
             if not metadata:
                 return result
             
-            # Add missing fields
-            updated = False
-            
-            if metadata.get('abstract') and not paper.get('abstract'):
-                paper['abstract'] = metadata['abstract']
-                result['fields_added'].append('abstract')
-                self.stats['abstracts_added'] += 1
-                updated = True
-            
-            if metadata.get('authors') and not paper.get('authors'):
-                paper['authors'] = metadata['authors']
-                result['fields_added'].append('authors')
-                self.stats['authors_added'] += 1
-                updated = True
-            
-            if metadata.get('venue') and not paper.get('venue'):
-                paper['venue'] = metadata['venue']
-                result['fields_added'].append('venue')
-                self.stats['venues_added'] += 1
-                updated = True
-            
-            if metadata.get('year') and not paper.get('year'):
-                paper['year'] = metadata['year']
-                result['fields_added'].append('year')
-                updated = True
-            
-            if metadata.get('title') and not paper.get('title'):
-                paper['title'] = metadata['title']
-                result['fields_added'].append('title')
-                updated = True
-            
-            # Add OA info if available
-            if metadata.get('open_access') is not None:
-                paper['open_access'] = metadata['open_access']
-            if metadata.get('oa_url'):
-                paper['oa_url'] = metadata['oa_url']
-            
-            # Update timestamp
-            if updated:
-                paper['enriched_at'] = datetime.utcnow().isoformat()
+            changes = {
+                field: metadata[field]
+                for field in ('abstract', 'authors', 'venue', 'year', 'title')
+                if metadata.get(field) and not paper.get(field)
+            }
+            expected = {k: paper.get(k) for k in (*changes, 'doi')}
+            if changes and self.db.update_paper_fields(paper['paper_id'], changes, expected=expected):
+                result['fields_added'] = list(changes)
                 result['enriched'] = True
                 self.stats['enriched'] += 1
-            
-            # Save to database
-            self.db.add_paper(paper)
-            
+                self.stats['abstracts_added'] += int('abstract' in changes)
+                self.stats['authors_added'] += int('authors' in changes)
+                self.stats['venues_added'] += int('venue' in changes)
+
         except Exception as e:
             logger.warning(f"Error enriching {doi}: {e}")
             result['error'] = str(e)
@@ -231,28 +198,18 @@ class BatchEnricher:
                 if best:
                     stats['found'] += 1
 
-                    # Update paper with found metadata
-                    if best.get('doi'):
-                        paper['doi'] = best['doi']
-                        paper['paper_id'] = f"doi:{best['doi']}"
-
-                    if best.get('abstract') and not paper.get('abstract'):
-                        paper['abstract'] = best['abstract']
-                        stats['enriched'] += 1
-
-                    if best.get('authors') and not paper.get('authors'):
-                        paper['authors'] = best['authors']
-
+                    changes = {
+                        field: best[field]
+                        for field in ('doi', 'abstract', 'authors', 'year')
+                        if best.get(field) and not paper.get(field)
+                    }
                     venue = best.get('venue') or best.get('journal')
                     if venue and not paper.get('venue'):
-                        paper['venue'] = venue
+                        changes['venue'] = venue
+                    expected = {k: paper.get(k) for k in (*changes, 'title', 'doi', 'authors', 'year')}
+                    if changes and self.db.update_paper_fields(paper['paper_id'], changes, expected=expected):
+                        stats['enriched'] += int('abstract' in changes)
 
-                    if best.get('year') and not paper.get('year'):
-                        paper['year'] = best['year']
-
-                    paper['enriched_at'] = datetime.utcnow().isoformat()
-                    self.db.add_paper(paper)
-                        
             except Exception as e:
                 logger.warning(f"Error searching for {paper.get('title', '?')[:50]}: {e}")
                 stats['errors'] += 1

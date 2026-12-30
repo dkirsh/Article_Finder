@@ -8,6 +8,7 @@ import logging
 from typing import Dict, Any, Optional, List
 
 from core.database import Database
+from core.paper_identity import normalize_title
 from ingest.doi_resolver import DOIResolver
 from ingest.title_metadata_repair import TitleMetadataRepairClient
 from ingest.pdf_cataloger import PDFCataloger
@@ -46,32 +47,31 @@ class AbstractFetcher:
         return self.title_repair.lookup(title=title, year=year, limit=5)
 
     def _update_paper_from_metadata(self, paper: Dict[str, Any], metadata: Dict[str, Any]) -> bool:
-        updated = False
+        changes = {
+            field: metadata[field]
+            for field in ('doi', 'title', 'authors', 'year', 'venue', 'publisher', 'url', 'abstract')
+            if metadata.get(field) and not paper.get(field)
+        }
+        abstract = changes.get('abstract')
+        if abstract:
+            score = self.cataloger._relevance_score(abstract.lower())
+            on_topic = score >= self.cataloger.OFF_TOPIC_THRESHOLD
+            changes.update(
+                topic_score=score,
+                topic_stage='final',
+                topic_decision='on_topic' if on_topic else 'off_topic',
+                off_topic_score=score,
+                off_topic_flag=int(not on_topic),
+            )
 
-        for field in ['doi', 'title', 'authors', 'year', 'venue', 'publisher', 'url']:
-            if metadata.get(field) and not paper.get(field):
-                paper[field] = metadata[field]
-                updated = True
-
-        if metadata.get('abstract') and not paper.get('abstract'):
-            paper['abstract'] = metadata['abstract']
-            updated = True
+        if not changes:
+            return False
+        expected = {k: paper.get(k) for k in (*changes, 'doi', 'title')}
+        if not self.db.update_paper_fields(paper['paper_id'], changes, expected=expected):
+            return False
+        if 'abstract' in changes:
             self.stats['abstracts_added'] += 1
-
-        if paper.get('abstract'):
-            abstract = paper['abstract'].lower()
-            score = self.cataloger._relevance_score(abstract)
-            paper['topic_score'] = score
-            paper['topic_stage'] = 'final'
-            paper['topic_decision'] = 'on_topic' if score >= self.cataloger.OFF_TOPIC_THRESHOLD else 'off_topic'
-            paper['off_topic_score'] = score
-            paper['off_topic_flag'] = 1 if paper['topic_decision'] == 'off_topic' else 0
-            updated = True
-
-        if updated:
-            self.db.add_paper(paper)
-
-        return updated
+        return True
 
     def reset_queue(self, status: str = 'not_found') -> int:
         """Reset queue items back to pending."""
@@ -95,20 +95,21 @@ class AbstractFetcher:
             doi = item.get('doi')
             title = item.get('title')
             year = item.get('year')
-            paper = None
-
-            if item.get('discovered_from'):
-                paper = self.db.get_paper(item['discovered_from'])
-
-            if not paper and doi and not doi.startswith('title:'):
-                paper = self.db.get_paper_by_doi(doi)
-
-            if not paper:
-                self._mark_queue(item, 'not_found', 'paper_missing')
-                self.stats['not_found'] += 1
-                continue
-
             try:
+                paper = None
+                if doi and not doi.startswith('title:'):
+                    # The discovery source can be a different, citing paper.
+                    paper = self.db.get_paper_by_doi(doi)
+                elif item.get('discovered_from') and normalize_title(title):
+                    source = self.db.get_paper(item['discovered_from'])
+                    if source and normalize_title(source.get('title')) == normalize_title(title):
+                        paper = source
+
+                if not paper:
+                    self._mark_queue(item, 'not_found', 'paper_missing')
+                    self.stats['not_found'] += 1
+                    continue
+
                 metadata = None
                 if doi and not doi.startswith('title:'):
                     metadata = self.resolver.resolve(doi)
@@ -143,9 +144,9 @@ class AbstractFetcher:
                 """
                 UPDATE expansion_queue
                 SET status = ?, rejection_reason = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE doi = ?
+                WHERE id = ?
                 """,
-                (status, reason, item.get('doi')),
+                (status, reason, item['id']),
             )
 
 

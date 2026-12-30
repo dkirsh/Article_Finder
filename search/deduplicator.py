@@ -507,6 +507,13 @@ class PDFMatcher:
         )
         
         if result.is_duplicate:
+            from core.paper_identity import normalize_doi
+            offered = normalize_doi(metadata.get("doi"))
+            if offered:
+                stored = self.db.get_paper(result.matched_paper_id)
+                current = normalize_doi(stored.get("doi")) if stored else ""
+                if current and current != offered:
+                    return None
             return result.matched_paper_id
         
         return None
@@ -545,8 +552,7 @@ class PDFMatcher:
                 if update_records:
                     paper = self.db.get_paper(paper_id)
                     if paper and not paper.get('pdf_path'):
-                        paper['pdf_path'] = str(pdf_path)
-                        self.db.add_paper(paper)
+                        self.db.update_paper_fields(paper_id, {'pdf_path': str(pdf_path)})
             else:
                 stats['unmatched'] += 1
                 stats['unmatched_files'].append(pdf_path.name)

@@ -27,7 +27,11 @@ class _StubBatchBundleBuilder:
 def test_discovery_job_phase_uses_batch_bundle_builder(monkeypatch, tmp_path: Path) -> None:
     pdf_path = tmp_path / "paper.pdf"
     pdf_path.write_bytes(b"%PDF-1.4\n")
-    paper = {"paper_id": "p1", "pdf_path": str(pdf_path)}
+    paper = {
+        "paper_id": "p1", "pdf_path": str(pdf_path),
+        "duplicate_check_pending": 0, "duplicate_decision": None,
+        "possible_duplicate": None, "ae_corpus_match_status": "unmatched",
+    }
     db = _DummyDB(paper)
     orchestrator = DiscoveryOrchestrator(db, email="test@example.com", job_output_directory=tmp_path / "jobs")
     orchestrator.current_run = DiscoveryRun(run_id="run1", started_at="2026-05-10T00:00:00")

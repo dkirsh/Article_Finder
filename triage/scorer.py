@@ -6,7 +6,6 @@ Scores papers against the multi-facet taxonomy and assigns triage decisions.
 
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
-from datetime import datetime
 import numpy as np
 
 import sys
@@ -139,14 +138,12 @@ class HierarchicalScorer:
         for node_id, score in result['node_scores'].items():
             self.db.set_paper_facet_score(paper_id, node_id, score, method='embedding')
         
-        # Update paper with triage info
-        paper['triage_score'] = result['triage_score']
-        paper['triage_decision'] = result['triage_decision']
-        paper['triage_reasons'] = result['triage_reasons']
-        paper['updated_at'] = datetime.utcnow().isoformat()
-        
-        self.db.add_paper(paper)
-        
+        self.db.update_paper_fields(paper_id, {
+            'triage_score': result['triage_score'],
+            'triage_decision': result['triage_decision'],
+            'triage_reasons': result['triage_reasons'],
+        })
+
         return result
     
     def score_all_papers(
@@ -264,26 +261,18 @@ class HierarchicalScorer:
             try:
                 result = self.score_paper(paper)
 
-                # Update paper with triage info
-                paper['triage_score'] = result['triage_score']
-                paper['triage_decision'] = result['triage_decision']
-                paper['triage_reasons'] = result.get('triage_reasons', [])
-
-                # Update status based on decision
-                if result['triage_decision'] == 'reject':
-                    paper['status'] = 'rejected'
-                    stats['rejected'] += 1
-                else:
-                    paper['status'] = 'candidate'
-                    stats['promoted'] += 1
-
+                rejected = result['triage_decision'] == 'reject'
                 # Store node scores
                 for node_id, score in result['node_scores'].items():
                     self.db.set_paper_facet_score(paper['paper_id'], node_id, score, method='embedding')
 
-                # Update paper in database
-                self.db.add_paper(paper)
-
+                self.db.update_paper_fields(paper['paper_id'], {
+                    'triage_score': result['triage_score'],
+                    'triage_decision': result['triage_decision'],
+                    'triage_reasons': result.get('triage_reasons', []),
+                    'status': 'rejected' if rejected else 'candidate',
+                })
+                stats['rejected' if rejected else 'promoted'] += 1
                 stats['scored'] += 1
                 stats['by_decision'][result['triage_decision']] += 1
 

@@ -355,7 +355,7 @@ class PDFCataloger:
     ]
     OFF_TOPIC_THRESHOLD = 0.06
     DOI_TEXT_PATTERN = re.compile(
-        r'(?:doi[:\s]*)?(?:https?://(?:dx\.)?doi\.org/)?'
+        r'(?<![a-z0-9])(?:doi[:\s]*)?(?:https?://(?:dx\.)?doi\.org/)?'
         r'(10\.\d{4,9}/[^\s"<>]+)',
         re.IGNORECASE
     )
@@ -489,7 +489,10 @@ class PDFCataloger:
         metadata.sha256 = self._compute_hash(pdf_path)
 
         if not metadata.doi and self.extract_doi_from_text:
-            text_doi = self._extract_doi_from_pdf_text(pdf_path)
+            text = extract_pdf_text(pdf_path, max_pages=2, max_chars=8000) or ""
+            text_doi = self._extract_doi_from_pdf_text(pdf_path, text)
+            if not text_doi and re.fullmatch(r"pdf[-_ ]*\d+", pdf_path.stem, re.I):
+                self._read_labeled_cover(metadata, text.split("\f", 1)[0])
             if text_doi:
                 metadata.doi = text_doi
                 metadata.extraction_method = 'doi_in_text'
@@ -552,30 +555,40 @@ class PDFCataloger:
         # Store in database
         if self.db and paper:
             try:
-                existing = None
-                if paper.get('doi'):
-                    existing = self.db.get_paper_by_doi(paper['doi'])
-                
-                if existing:
-                    # Update with PDF path
-                    existing['pdf_path'] = str(metadata.filepath)
-                    existing['pdf_sha256'] = metadata.sha256
-                    existing['pdf_bytes'] = metadata.file_size
-                    self.db.add_paper(existing)
-                    self.stats['updated'] += 1
-                else:
-                    self.db.add_paper(paper)
-                    self.stats['created'] += 1
-                    
+                saved = self.db.save_paper(paper)
+                paper['paper_id'] = saved['paper_id']
+                self.stats['created' if saved['created'] else 'updated'] += 1
+                if paper.get('topic_decision') == 'possibly_off_topic':
+                    queue_key = paper.get('doi') or self._queue_key_from_title(paper.get('title') or '')
+                    if queue_key:
+                        self.db.add_to_expansion_queue(
+                            queue_key, title=paper.get('title'),
+                            discovered_from=saved['paper_id'], priority_score=0.8,
+                        )
             except Exception as e:
                 logger.warning(f"Database error for {pdf_path.name}: {e}")
                 self.stats['errors'].append(f"{pdf_path.name}: {e}")
+                self.stats['failed_files'].append(pdf_path.name)
+                return None
         
         return paper
 
-    def _extract_doi_from_pdf_text(self, pdf_path: Path) -> Optional[str]:
+    @staticmethod
+    def _read_labeled_cover(metadata, text):
+        """Use an explicit bibliographic cover when the filename is just an ID."""
+        match = re.match(
+            r"\s*(?P<title>[^\n]+(?:\n[^\n]+){0,4}?)\nAuthor\(s\):[ \t]*(?P<authors>[^\n]+)"
+            r"\nSource:[^\n]*?\b(?P<year>(?:19|20)\d{2})\b", text)
+        if match and match["title"].strip() and match["authors"].strip():
+            metadata.title = " ".join(match["title"].split())
+            metadata.authors = re.split(r"\s+and\s+|;\s*", match["authors"].strip())
+            metadata.year = int(match["year"])
+            metadata.extraction_method = "labeled_cover"
+
+    def _extract_doi_from_pdf_text(self, pdf_path: Path, pdf_text=None) -> Optional[str]:
         """Try to extract a DOI from the PDF text."""
-        pdf_text = extract_pdf_text(pdf_path, max_pages=2, max_chars=8000)
+        if pdf_text is None:
+            pdf_text = extract_pdf_text(pdf_path, max_pages=2, max_chars=8000)
         if not pdf_text:
             return None
 
@@ -851,12 +864,6 @@ class PDFCataloger:
                 'year': metadata.year,
             }
         
-        # Generate paper_id
-        if paper.get('doi'):
-            paper['paper_id'] = f"doi:{paper['doi']}"
-        else:
-            paper['paper_id'] = f"sha256:{metadata.sha256[:12]}"
-        
         # Add file info
         paper['pdf_path'] = str(metadata.filepath)
         paper['pdf_sha256'] = metadata.sha256
@@ -886,15 +893,6 @@ class PDFCataloger:
                 paper['topic_decision'] = 'possibly_off_topic'
                 paper['off_topic_score'] = score
                 paper['off_topic_flag'] = 0
-                if self.db:
-                    queue_key = paper.get('doi') or self._queue_key_from_title(paper.get('title') or '')
-                    if queue_key:
-                        self.db.add_to_expansion_queue(
-                            queue_key,
-                            title=paper.get('title'),
-                            discovered_from=paper.get('paper_id'),
-                            priority_score=0.8,
-                        )
             else:
                 paper['topic_decision'] = 'needs_abstract'
                 paper['off_topic_score'] = score

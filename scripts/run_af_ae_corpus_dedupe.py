@@ -64,6 +64,7 @@ def run_dedupe(
 
     stats = {
         "selected": len(rows),
+        "changed_during_check": 0,
         "matched": 0,
         "ambiguous": 0,
         "unmatched": 0,
@@ -115,8 +116,9 @@ def run_dedupe(
                 ae_corpus_match_confidence = ?,
                 ae_corpus_match_candidates_json = ?,
                 ae_corpus_deduped_at = ?,
+                duplicate_check_pending = 0,
                 updated_at = ?
-            WHERE paper_id = ?
+            WHERE paper_id = ? AND doi IS ? AND title IS ? AND year IS ?
             """,
             (
                 fields["ae_corpus_match_status"],
@@ -126,9 +128,13 @@ def run_dedupe(
                 fields["ae_corpus_match_candidates_json"],
                 fields["ae_corpus_deduped_at"],
                 deduped_at,
-                row["paper_id"],
+                row["paper_id"], row["doi"], row["title"], row["year"],
             ),
         )
+        if not cur.rowcount:
+            # The lookup used an old identity. Preserve the newer row and its hold.
+            stats["changed_during_check"] += 1
+            continue
 
         status = fields["ae_corpus_match_status"]
         basis = fields["ae_corpus_match_basis"]

@@ -24,6 +24,8 @@ from datetime import datetime
 from pathlib import Path
 from enum import Enum
 
+from core.paper_identity import duplicate_hold_reason
+
 logger = logging.getLogger(__name__)
 
 
@@ -402,9 +404,11 @@ class DiscoveryOrchestrator:
             
             for item in queue:
                 try:
+                    # A title queue item already has a local paper and no DOI.
+                    if (item.get("doi") or "").startswith("title:"):
+                        continue
                     # Create paper record from queue item
                     paper = {
-                        'paper_id': f"doi:{item['doi']}" if item.get('doi') else f"title:{item.get('title', 'unknown')[:50]}",
                         'doi': item.get('doi'),
                         'title': item.get('title'),
                         'authors': item.get('authors', []),
@@ -412,20 +416,15 @@ class DiscoveryOrchestrator:
                         'abstract': item.get('abstract'),
                         'source': 'expansion',
                         'triage_decision': 'needs_review',
-                        'discovery_metadata': {
-                            'discovered_from': item.get('discovered_from'),
-                            'discovery_type': item.get('discovery_type'),
-                            'relevance_score': item.get('relevance_score')
-                        }
                     }
-                    
-                    self.db.add_paper(paper)
-                    
+
+                    saved = self.db.save_paper(paper)
+
                     # Update queue status
                     self.db.update_expansion_queue_status(item.get('doi'), 'processed')
                     
-                    stats.items_succeeded += 1
-                    
+                    stats.items_succeeded += int(saved['created'])
+
                 except Exception as e:
                     stats.items_failed += 1
                     logger.warning(f"Failed to process queue item: {e}")
@@ -475,7 +474,9 @@ class DiscoveryOrchestrator:
             
             # Get papers ready for AE
             papers = self.db.get_papers_by_status('send_to_eater', limit=100)
-            papers_with_pdf = [p for p in papers if p.get('pdf_path')]
+            papers_with_pdf = [
+                p for p in papers if p.get('pdf_path') and not duplicate_hold_reason(p)
+            ]
             
             stats.items_processed = len(papers_with_pdf)
             

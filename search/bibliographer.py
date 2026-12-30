@@ -29,6 +29,7 @@ Usage:
 """
 
 import os
+import hashlib
 import json
 import time
 import logging
@@ -38,6 +39,8 @@ from typing import Dict, List, Optional, Tuple, Set, Any
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 import requests
+
+from core.paper_identity import IdentityConflict, normalize_doi
 
 logger = logging.getLogger(__name__)
 
@@ -290,12 +293,38 @@ class SemanticScholarSearcher:
     BASE_URL = "https://api.semanticscholar.org/graph/v1"
     
     def __init__(self, api_key: str = None):
-        self.api_key = api_key or os.environ.get('SEMANTIC_SCHOLAR_API_KEY')
+        from config.loader import get
+        self.api_key = (api_key or get("apis.semantic_scholar.api_key") or
+                        os.environ.get("SEMANTIC_SCHOLAR_API_KEY"))
+        rate = float(get("apis.semantic_scholar.rate_limit") or 1)
+        self._interval = max(1.0, 1.0 / rate) if rate > 0 else 1.0
         self.session = requests.Session()
         self.session.headers['User-Agent'] = 'ArticleFinder/3.2'
         if self.api_key:
             self.session.headers['x-api-key'] = self.api_key
     
+    def _request(self, params):
+        url = f"{self.BASE_URL}/paper/search"
+
+        # One shared slot per local user across workers and both search paths.
+        # Never put a credential or its fingerprint into a file.
+        import fcntl
+        folder = Path.home() / ".cache" / "article_finder"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (folder / "scholar-rate").open("a+") as slot:
+            fcntl.flock(slot, fcntl.LOCK_EX)
+            slot.seek(0)
+            previous = slot.read().strip()
+            if previous:
+                elapsed = time.monotonic() - float(previous)
+                if 0 <= elapsed < self._interval:
+                    time.sleep(self._interval - elapsed)
+            slot.seek(0)
+            slot.truncate()
+            slot.write(str(time.monotonic()))
+            slot.flush()
+            return self.session.get(url, params=params, timeout=30, allow_redirects=False)
+
     def search(self, query: str, limit: int = 50) -> List[Dict]:
         """Search Semantic Scholar for papers."""
         papers = []
@@ -313,11 +342,7 @@ class SemanticScholarSearcher:
                 if retry_without_key:
                     self.session.headers.pop('x-api-key', None)
 
-                response = self.session.get(
-                    f"{self.BASE_URL}/paper/search",
-                    params=params,
-                    timeout=30
-                )
+                response = self._request(params)
                 response.raise_for_status()
                 data = response.json()
 
@@ -329,16 +354,16 @@ class SemanticScholarSearcher:
             except requests.HTTPError as e:
                 if (
                     response is not None
-                    and response.status_code == 403
+                    and response.status_code in (401, 403)
                     and not retry_without_key
                     and 'x-api-key' in self.session.headers
                 ):
-                    logger.warning("Semantic Scholar API key rejected; retrying without key")
+                    logger.warning("Semantic Scholar refused the configured key. Retrying without credentials.")
                     continue
-                logger.warning(f"Semantic Scholar search failed for '{query}': {e}")
+                logger.warning("Semantic Scholar search failed (%s)", type(e).__name__)
                 break
             except Exception as e:
-                logger.warning(f"Semantic Scholar search failed for '{query}': {e}")
+                logger.warning("Semantic Scholar search failed (%s)", type(e).__name__)
                 break
         
         return papers
@@ -938,7 +963,7 @@ class Bibliographer:
             papers = self.db.search_papers("", limit=10000)
             for paper in papers:
                 if paper.get('doi'):
-                    self._existing_dois.add(paper['doi'].lower())
+                    self._existing_dois.add(normalize_doi(paper['doi']))
         except Exception as e:
             logger.warning(f"Could not pre-load DOIs: {e}")
     
@@ -1037,7 +1062,7 @@ class Bibliographer:
         
         for paper in unique_papers:
             result = self._evaluate_and_import(paper, cell.cell_id)
-            if result == 'imported':
+            if result in ('imported', 'deferred'):
                 imported += 1
             elif result == 'rejected':
                 rejected += 1
@@ -1185,44 +1210,19 @@ class Bibliographer:
         return queries[:6]
     
     def _deduplicate(self, papers: List[Dict]) -> List[Dict]:
-        """Deduplicate papers by DOI or title signature."""
+        """Suppress repeated offers while preserving changed metadata for review."""
         unique = {}
-        
         for paper in papers:
             sig = self._signature(paper)
-            
-            # Skip if we've seen this in this session
-            if sig in self._seen_signatures:
-                continue
-            
-            # Skip if DOI exists in database
-            doi = paper.get('doi')
-            if doi and doi.lower() in self._existing_dois:
-                self._seen_signatures.add(sig)
-                continue
-            
-            if sig not in unique:
-                unique[sig] = paper
-            else:
-                # Merge: prefer record with more data
-                existing = unique[sig]
-                if paper.get('abstract') and not existing.get('abstract'):
-                    existing['abstract'] = paper['abstract']
-                if paper.get('doi') and not existing.get('doi'):
-                    existing['doi'] = paper['doi']
-        
+            if sig not in self._seen_signatures:
+                unique.setdefault(sig, paper)
         return list(unique.values())
-    
+
     def _signature(self, paper: Dict) -> str:
-        """Generate deduplication signature."""
-        if paper.get('doi'):
-            return f"doi:{paper['doi'].lower()}"
-        
-        title = paper.get('title', '')
-        title_norm = ''.join(c for c in title.lower() if c.isalnum())[:60]
-        year = paper.get('year', 'unknown')
-        return f"title:{title_norm}:{year}"
-    
+        """Cache identical offers only. Identity resolution belongs to the database."""
+        payload = json.dumps(paper, sort_keys=True, default=str).encode()
+        return hashlib.sha256(payload).hexdigest()
+
     def _evaluate_and_import(self, paper: Dict, cell_id: str) -> str:
         """
         Evaluate paper relevance and import if above threshold.
@@ -1234,14 +1234,25 @@ class Bibliographer:
         if sig in self._seen_signatures:
             return 'duplicate'
         
-        self._seen_signatures.add(sig)
-        
+        doi = normalize_doi(paper.get('doi'))
+        known = doi in self._existing_dois
+        if doi and not known:
+            # The preload is bounded and may predate another writer's import.
+            try:
+                known = self.db.get_paper_by_doi(doi) is not None
+            except IdentityConflict:
+                # Let save_paper keep the ambiguous offer for review.
+                known = True
+
         # Score against taxonomy
         score = 0.0  # Default if scorer unavailable
         triage_decision = 'pending'
         defer_reason = None  # Track if we need to defer instead of reject
 
-        if self.scorer:
+        if known:
+            # Offer metadata even on a DOI hit. Existing triage stays untouched.
+            defer_reason = 'known_doi'
+        elif self.scorer:
             try:
                 result = self.scorer.score_paper(paper)
                 score = result.get('triage_score', 0.0)
@@ -1260,37 +1271,9 @@ class Bibliographer:
             logger.warning("Scorer unavailable - deferring paper for later scoring")
             defer_reason = 'scorer_unavailable'
 
-        # If scorer failed, import as pending_scorer for later processing
-        if defer_reason:
-            try:
-                paper_data = {
-                    'title': paper.get('title'),
-                    'authors': paper.get('authors', []),
-                    'year': paper.get('year'),
-                    'venue': paper.get('journal') or paper.get('venue'),
-                    'doi': paper.get('doi'),
-                    'abstract': paper.get('abstract'),
-                    'url': paper.get('pdf_url') or paper.get('url'),
-                    'source': f"bibliographer:{cell_id}",
-                    'ingest_method': 'bibliographer',
-                    'status': 'pending_scorer',
-                    'triage_score': None,
-                    'triage_decision': 'pending'
-                }
-                paper_data = {k: v for k, v in paper_data.items() if v is not None}
-                self.db.add_paper(paper_data)
-
-                if paper.get('doi'):
-                    self._existing_dois.add(paper['doi'].lower())
-
-                return 'deferred'
-            except Exception as e:
-                logger.debug(f"Deferred import failed: {e}")
-                return 'rejected'
-
-        if score < self.threshold:
+        if not defer_reason and score < self.threshold:
             return 'rejected'
-        
+
         # Import to database
         # v3.2.3 schema: paper_id, doi, title, authors, year, venue, abstract, url
         #                source, ingest_method, status, triage_score, triage_decision
@@ -1305,20 +1288,22 @@ class Bibliographer:
                 'url': paper.get('pdf_url') or paper.get('url'),
                 'source': f"bibliographer:{cell_id}",
                 'ingest_method': 'bibliographer',
-                'status': 'candidate',
-                'triage_score': score,
+                'status': 'pending_scorer' if defer_reason else 'candidate',
+                'triage_score': None if defer_reason else score,
                 'triage_decision': triage_decision
             }
             
             # Remove None values to avoid SQL issues
             paper_data = {k: v for k, v in paper_data.items() if v is not None}
             
-            self.db.add_paper(paper_data)
-            
-            if paper.get('doi'):
-                self._existing_dois.add(paper['doi'].lower())
-            
-            return 'imported'
+            saved = self.db.save_paper(paper_data)
+            self._seen_signatures.add(sig)
+            if doi:
+                self._existing_dois.add(doi)
+
+            if not saved['created']:
+                return 'duplicate'
+            return 'deferred' if defer_reason else 'imported'
             
         except Exception as e:
             logger.debug(f"Import failed: {e}")

@@ -74,6 +74,30 @@ def _migration_add_ae_corpus_dedupe_fields(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(conn, "papers", column_name, ddl_fragment)
 
 
+def _migration_duplicate_review(conn: sqlite3.Connection) -> None:
+    _add_column_if_missing(conn, "papers", "possible_duplicate", "possible_duplicate TEXT")
+    _add_column_if_missing(conn, "papers", "duplicate_check_pending",
+                           "duplicate_check_pending INTEGER NOT NULL DEFAULT 0")
+    conn.execute("""CREATE VIEW IF NOT EXISTS duplicate_review AS
+                    SELECT paper_id, title, doi, possible_duplicate, duplicate_check_pending
+                    FROM papers WHERE possible_duplicate IS NOT NULL OR duplicate_check_pending = 1""")
+
+
+def _migration_identity_decisions(conn: sqlite3.Connection) -> None:
+    _add_column_if_missing(conn, "papers", "duplicate_decision",
+                           "duplicate_decision TEXT CHECK (duplicate_decision IN ('same','distinct'))")
+    conn.execute("""UPDATE papers SET duplicate_check_pending = 1
+                    WHERE trim(coalesce(ae_corpus_deduped_at,'')) = ''""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS identity_conflicts (
+        id INTEGER PRIMARY KEY, offered TEXT NOT NULL, reason TEXT NOT NULL,
+        at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, who TEXT, resolved_at TEXT, how TEXT,
+        UNIQUE (offered, reason))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS human_decisions (
+        id INTEGER PRIMARY KEY, paper_id TEXT NOT NULL REFERENCES papers(paper_id),
+        question TEXT NOT NULL, verdict TEXT NOT NULL, reason TEXT NOT NULL,
+        decided_by TEXT NOT NULL, decided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+
+
 SCHEMA_MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=3,
@@ -95,6 +119,8 @@ SCHEMA_MIGRATIONS: tuple[SchemaMigration, ...] = (
         description="Add AE corpus dedupe persistence fields to papers",
         apply=_migration_add_ae_corpus_dedupe_fields,
     ),
+    SchemaMigration(7, "Expose local collisions and incomplete AE checks", _migration_duplicate_review),
+    SchemaMigration(8, "Record identity conflicts and human decisions", _migration_identity_decisions),
 )
 
 
