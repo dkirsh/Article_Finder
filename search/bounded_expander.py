@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from core.expansion_queue import queue_key_from_title
-from core.paper_identity import normalize_doi
+from core.paper_identity import normalize_doi, supplied
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,7 @@ class BoundedExpander:
         
         # Track what we've seen to avoid duplicates
         self._seen_dois = set()
+        self._pending = {}
     
     @property
     def openalex(self):
@@ -131,16 +132,30 @@ class BoundedExpander:
         self._deduplicator.load_index()
         
         # A shared title is a lookup hint, never sufficient to skip an offer.
-        for items in (self.db.search_papers(limit=50000),
-                      self.db.get_expansion_queue(limit=50000)):
-            for item in items:
-                doi = normalize_doi(item.get("doi"))
-                if doi and not doi.startswith("title:"):
-                    self._seen_dois.add(doi)
+        self._seen_dois.clear()
+        self._pending.clear()
+        for paper in self.db.search_papers(limit=50000):
+            doi = normalize_doi(paper.get("doi"))
+            if doi:
+                self._seen_dois.add(doi)
+        for item in self.db.get_expansion_queue(limit=-1):
+            self._index_pending(item["doi"], item)
         logger.info("Loaded %d DOIs for dedup", len(self._seen_dois))
 
-    def _is_duplicate(self, doi: Optional[str], title: Optional[str]) -> bool:
-        return normalize_doi(doi) in self._seen_dois
+    def _index_pending(self, key, item):
+        doi = normalize_doi(key)
+        if not doi or doi.startswith("title:"):
+            return
+        self._seen_dois.add(doi)
+        raw, missing = self._pending.get(doi, (key, ("title", "authors", "year", "abstract")))
+        self._pending[doi] = raw, tuple(k for k in missing if not supplied(k, item.get(k)))
+
+    def _is_duplicate(self, doi, candidate):
+        key = normalize_doi(doi)
+        if key not in self._seen_dois:
+            return False
+        _, missing = self._pending.get(key, (None, ()))
+        return not any(supplied(k, candidate.get(k)) for k in missing)
 
     def expand_paper(
         self,
@@ -213,10 +228,9 @@ class BoundedExpander:
     def _process_candidate(self, candidate: Dict[str, Any], stats: ExpansionStats):
         """Process a single candidate paper."""
         doi = candidate.get('doi')
-        title = candidate.get('title')
         
         # Deduplication check
-        if self._is_duplicate(doi, title):
+        if self._is_duplicate(doi, candidate):
             stats.duplicates_skipped += 1
             return
         
@@ -234,11 +248,9 @@ class BoundedExpander:
                 stats.errors += 1
                 logger.warning("Expansion offer held in identity_conflicts")
                 return
-            if normalize_doi(doi):
-                self._seen_dois.add(normalize_doi(doi))
-            if result == "repeat":
+            if result == "repeat" and normalize_doi(doi) not in self._pending:
                 stats.duplicates_skipped += 1
-            else:
+            elif result == "created":
                 stats.queued += 1
         else:
             stats.rejected += 1
@@ -253,12 +265,17 @@ class BoundedExpander:
             raise ValueError("Cannot queue a discovery without a DOI or title")
         # SQLite binds NumPy float32 scores as blobs unless explicitly converted.
         score = float(scored.relevance_score)
-        return self.db.add_to_expansion_queue(
+        # A legacy row may use a prefixed or mixed-case spelling as its key.
+        key = self._pending.get(normalize_doi(key), (key, ()))[0]
+        result = self.db.add_to_expansion_queue(
             doi=key, title=scored.title, discovered_from=scored.discovered_from,
             priority_score=score, authors=scored.authors, year=scored.year,
             abstract=scored.abstract, discovery_type=scored.discovery_type,
             discovery_depth=scored.discovery_depth, relevance_score=score,
         )
+        if result != "conflict":
+            self._index_pending(key, vars(scored))
+        return result
 
     def expand_corpus(
         self,

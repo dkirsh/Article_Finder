@@ -312,3 +312,34 @@ def test_queue_fills_blank_metadata_and_preserves_it_on_retry(db, doi):
     assert row["authors"] == full.authors
     assert row["year"] == full.year
     assert row["abstract"] == full.abstract
+
+
+@pytest.mark.parametrize("title", [None, "   ", "Cloud paths"])
+@pytest.mark.parametrize("offer", ["10.9999/cloud", "doi:10.9999/CLOUD"])
+def test_reload_enriches_pending_citation(db, tmp_path, title, offer):
+    from search.citation_network import CitationFetcher
+    from search.bounded_expander import ExpansionStats
+
+    seed = db.add_paper({"title": "Original sky", "doi": "10.9999/seed"})
+    fetcher = CitationFetcher.__new__(CitationFetcher)
+    fetcher.db = db
+    fetcher._add_citation(seed, "10.9999/cloud", title, None, "reference")
+    worker = BoundedExpander(database.Database(tmp_path / "queue.db"), "")
+    worker._load_existing_identifiers()
+    worker._filter = MagicMock()
+    worker._filter.should_queue.return_value = True, "accepted"
+    worker._scorer = MagicMock()
+    full = candidate(offer)
+    partial = candidate(offer)
+    partial.abstract = None
+    worker._scorer.score_candidate.side_effect = [partial, full]
+    stats = ExpansionStats()
+    for item in (partial, full, full):
+        worker._process_candidate(vars(item), stats)
+    assert stats.scored == 2 and stats.queued == 0
+    (row,) = db.get_expansion_queue()
+    assert row["title"] == full.title and row["authors"] == full.authors
+    assert row["year"] == full.year and row["abstract"] == full.abstract
+    assert row["discovered_from"] == seed
+    assert run_queue(db) == (1, 1, 0)
+    assert db.get_paper_by_doi(full.doi)["abstract"] == full.abstract

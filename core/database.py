@@ -1005,6 +1005,8 @@ class Database:
                         self._remember_conflict(conn, offered, "expansion_queue_field_differs")
                         return "conflict"
             # Legacy rows can store missing metadata as blank strings or JSON [].
+            if supplied("title", old.get("title")):
+                title = old["title"]
             if supplied("authors", old.get("authors")):
                 authors = old["authors"]
             if supplied("abstract", old.get("abstract")):
@@ -1020,7 +1022,7 @@ class Database:
                        discovery_count = discovery_count + 1,
                        priority_score = MAX(COALESCE(priority_score, excluded.priority_score),
                                             excluded.priority_score),
-                       title = COALESCE(NULLIF(title, ''), excluded.title),
+                       title = excluded.title,
                        discovered_from = COALESCE(discovered_from, excluded.discovered_from),
                        authors = excluded.authors,
                        year = excluded.year,
