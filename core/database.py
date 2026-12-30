@@ -988,9 +988,29 @@ class Database:
         discovery_type: Optional[str] = None,
         discovery_depth: Optional[int] = None,
         relevance_score: Optional[float] = None,
-    ) -> None:
-        """Add a paper to the expansion queue."""
+    ) -> str:
+        """Return created, repeat or conflict. Never combine competing title offers."""
         with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT * FROM expansion_queue WHERE doi=?", (doi,)).fetchone()
+            old = self._row_to_dict(existing) if existing else {}
+            if existing and doi.startswith("title:"):
+                offered = dict(queue_key=doi, title=title, authors=authors, year=year,
+                               abstract=abstract, discovered_from=discovered_from,
+                               discovery_type=discovery_type, discovery_depth=discovery_depth,
+                               relevance_score=relevance_score, priority_score=priority_score)
+                for field in ("title", "authors", "year", "abstract"):
+                    if (supplied(field, old[field]) and supplied(field, offered[field])
+                            and _clean_text(old[field]) != _clean_text(offered[field])):
+                        self._remember_conflict(conn, offered, "expansion_queue_field_differs")
+                        return "conflict"
+            # Legacy rows can store missing metadata as blank strings or JSON [].
+            if supplied("authors", old.get("authors")):
+                authors = old["authors"]
+            if supplied("abstract", old.get("abstract")):
+                abstract = old["abstract"]
+            if supplied("year", old.get("year")):
+                year = old["year"]
             conn.execute(
                 """INSERT INTO expansion_queue
                    (doi, title, discovered_from, priority_score, authors, year,
@@ -1002,9 +1022,9 @@ class Database:
                                             excluded.priority_score),
                        title = COALESCE(NULLIF(title, ''), excluded.title),
                        discovered_from = COALESCE(discovered_from, excluded.discovered_from),
-                       authors = COALESCE(authors, excluded.authors),
-                       year = COALESCE(year, excluded.year),
-                       abstract = COALESCE(abstract, excluded.abstract),
+                       authors = excluded.authors,
+                       year = excluded.year,
+                       abstract = excluded.abstract,
                        discovery_type = COALESCE(discovery_type, excluded.discovery_type),
                        discovery_depth = COALESCE(discovery_depth, excluded.discovery_depth),
                        relevance_score = COALESCE(relevance_score, excluded.relevance_score),
@@ -1013,6 +1033,7 @@ class Database:
                  json.dumps(authors) if isinstance(authors, list) else authors, year,
                  abstract, discovery_type, discovery_depth, relevance_score, utc_now_iso()),
             )
+            return "repeat" if existing else "created"
     
     def get_expansion_queue(self, status: str = 'pending', limit: int = 50) -> List[Dict]:
         """Get papers in the expansion queue."""

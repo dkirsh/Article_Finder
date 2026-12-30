@@ -248,3 +248,67 @@ def test_failed_reference_lookup_is_counted(citation_runner):
     expansion, = [p for p in result.phases if p.phase == "expanding"]
     assert expansion.items_failed == 1
     assert expansion.details["references_discovered"] == 1
+
+
+def offer_all(db, *items):
+    from search.bounded_expander import ExpansionStats
+
+    worker = BoundedExpander(db, "")
+    worker._scorer = MagicMock()
+    worker._scorer.score_candidate.side_effect = items
+    worker._filter = MagicMock()
+    worker._filter.should_queue.return_value = True, "accepted"
+    stats = ExpansionStats()
+    for item in items:
+        worker._process_candidate(vars(item), stats)
+    return stats
+
+
+def test_equal_titles_do_not_hide_distinct_dois(db, tmp_path):
+    first, next_item = candidate("10.9999/one"), candidate("10.9999/two")
+    next_item.authors, next_item.year = ["Group Y"], 2021
+    stats = offer_all(db, first, next_item, candidate("DOI:10.9999/TWO"))
+    assert (stats.queued, stats.duplicates_skipped) == (2, 1)
+    reopened = database.Database(tmp_path / "queue.db")
+    assert run_queue(reopened) == (2, 2, 0)
+    assert {p["doi"] for p in reopened.search_papers()} == {first.doi, next_item.doi}
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("attr,value", [("authors", ["Group Y"]), ("year", 2021)])
+def test_title_key_conflict_survives_retry_and_promotion(db, tmp_path, direct, attr, value):
+    import json
+
+    first, other = candidate(None), candidate(None)
+    setattr(other, attr, value)
+    if direct:
+        for item in [first, other, other]:
+            BoundedExpander(db, "")._add_to_queue(item)
+    else:
+        stats = offer_all(db, first, other, first)
+        assert (stats.queued, stats.duplicates_skipped, stats.errors) == (1, 1, 1)
+    reopened = database.Database(tmp_path / "queue.db")
+    (item,) = reopened.get_expansion_queue()
+    assert item["discovery_count"] == (1 if direct else 2)
+    assert (item["authors"], item["year"]) == (first.authors, first.year)
+    assert run_queue(reopened) == (1, 1, 0)
+    BoundedExpander(reopened, "")._add_to_queue(other)
+    assert not reopened.get_expansion_queue()
+    with reopened.connection() as conn:
+        (conflict,) = conn.execute("SELECT offered FROM identity_conflicts").fetchall()
+    offer = json.loads(conflict[0])
+    assert offer[attr] == value and offer["title"] == first.title
+    assert not offer.get("doi")
+
+
+@pytest.mark.parametrize("doi", [None, "10.9999/partial"])
+def test_queue_fills_blank_metadata_and_preserves_it_on_retry(db, doi):
+    sparse, full = candidate(doi), candidate(doi)
+    sparse.authors, sparse.year, sparse.abstract = [], None, "  "
+    worker = BoundedExpander(db, "")
+    for item in [sparse, full, sparse]:
+        worker._add_to_queue(item)
+    (row,) = db.get_expansion_queue()
+    assert row["authors"] == full.authors
+    assert row["year"] == full.year
+    assert row["abstract"] == full.abstract

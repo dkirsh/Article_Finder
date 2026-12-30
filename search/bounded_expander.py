@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from core.expansion_queue import queue_key_from_title
+from core.paper_identity import normalize_doi
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +94,6 @@ class BoundedExpander:
         
         # Track what we've seen to avoid duplicates
         self._seen_dois = set()
-        self._seen_titles = set()
     
     @property
     def openalex(self):
@@ -130,49 +130,18 @@ class BoundedExpander:
         self._deduplicator = Deduplicator(self.db)
         self._deduplicator.load_index()
         
-        # Keep simple sets for quick checks too
-        papers = self.db.search_papers(limit=50000)
-        
-        for paper in papers:
-            if paper.get('doi'):
-                self._seen_dois.add(paper['doi'].lower())
-            if paper.get('title'):
-                self._seen_titles.add(self._normalize_title(paper['title']))
-        
-        # Also load from expansion queue
-        queue = self.db.get_expansion_queue(limit=50000)
-        for item in queue:
-            if item.get('doi'):
-                self._seen_dois.add(item['doi'].lower())
-            if item.get('title'):
-                self._seen_titles.add(self._normalize_title(item['title']))
-        
-        logger.info(f"Loaded {len(self._seen_dois)} DOIs and {len(self._seen_titles)} titles for dedup")
-    
-    def _normalize_title(self, title: str) -> str:
-        """Normalize title for duplicate detection."""
-        import re
-        # Lowercase, remove punctuation, collapse whitespace
-        normalized = title.lower()
-        normalized = re.sub(r'[^\w\s]', '', normalized)
-        normalized = ' '.join(normalized.split())
-        return normalized
-    
+        # A shared title is a lookup hint, never sufficient to skip an offer.
+        for items in (self.db.search_papers(limit=50000),
+                      self.db.get_expansion_queue(limit=50000)):
+            for item in items:
+                doi = normalize_doi(item.get("doi"))
+                if doi and not doi.startswith("title:"):
+                    self._seen_dois.add(doi)
+        logger.info("Loaded %d DOIs for dedup", len(self._seen_dois))
+
     def _is_duplicate(self, doi: Optional[str], title: Optional[str]) -> bool:
-        """Check if paper is already in corpus or queue."""
-        if doi and doi.lower() in self._seen_dois:
-            return True
-        if title and self._normalize_title(title) in self._seen_titles:
-            return True
-        return False
-    
-    def _mark_seen(self, doi: Optional[str], title: Optional[str]):
-        """Mark a paper as seen."""
-        if doi:
-            self._seen_dois.add(doi.lower())
-        if title:
-            self._seen_titles.add(self._normalize_title(title))
-    
+        return normalize_doi(doi) in self._seen_dois
+
     def expand_paper(
         self,
         paper_id: str,
@@ -260,9 +229,17 @@ class BoundedExpander:
         
         if should_queue:
             # Add to expansion queue
-            self._add_to_queue(scored)
-            self._mark_seen(doi, title)
-            stats.queued += 1
+            result = self._add_to_queue(scored)
+            if result == "conflict":
+                stats.errors += 1
+                logger.warning("Expansion offer held in identity_conflicts")
+                return
+            if normalize_doi(doi):
+                self._seen_dois.add(normalize_doi(doi))
+            if result == "repeat":
+                stats.duplicates_skipped += 1
+            else:
+                stats.queued += 1
         else:
             stats.rejected += 1
             # Track rejection reasons
@@ -276,7 +253,7 @@ class BoundedExpander:
             raise ValueError("Cannot queue a discovery without a DOI or title")
         # SQLite binds NumPy float32 scores as blobs unless explicitly converted.
         score = float(scored.relevance_score)
-        self.db.add_to_expansion_queue(
+        return self.db.add_to_expansion_queue(
             doi=key, title=scored.title, discovered_from=scored.discovered_from,
             priority_score=score, authors=scored.authors, year=scored.year,
             abstract=scored.abstract, discovery_type=scored.discovery_type,
