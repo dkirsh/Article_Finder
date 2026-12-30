@@ -32,3 +32,6 @@ archive check.
 - each weekly run must archive a timestamped JSON payload under
   `data/health_reports/`
 - the latest payload must also be materialized as `data/health_reports/latest.json`
+
+For identity, review, scoring and eligibility across stages, see the
+[draft pipeline amendment](AF_PIPELINE_AUTHORITY_2026-05-10.md#discovery-through-handoff--draft-amendment-2026-12-30).

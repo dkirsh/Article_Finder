@@ -42,3 +42,6 @@ In `papers`:
 
 No attachment claim is valid merely because a row exists. The file and the
 derived handoff references must resolve on disk.
+
+For identity, review, scoring and eligibility across stages, see the
+[draft pipeline amendment](AF_PIPELINE_AUTHORITY_2026-05-10.md#discovery-through-handoff--draft-amendment-2026-12-30).

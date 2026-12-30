@@ -49,3 +49,6 @@ In `papers`:
 
 AF health is not green merely because paths exist. The AE result state must
 also agree with the actual output bundle semantics.
+
+For identity, review, scoring and eligibility across stages, see the
+[draft pipeline amendment](AF_PIPELINE_AUTHORITY_2026-05-10.md#discovery-through-handoff--draft-amendment-2026-12-30).
