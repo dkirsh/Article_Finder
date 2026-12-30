@@ -16,6 +16,8 @@ from typing import Optional, Dict, Any, List
 from dataclasses import dataclass, field
 import jsonschema
 
+from core.paper_identity import pdf_fingerprint
+
 
 # Load schema for validation (path relative to package)
 SCHEMA_DIR = Path(__file__).parent.parent / "schemas"
@@ -32,11 +34,7 @@ def load_schema(schema_name: str) -> Dict:
 
 def compute_pdf_hash(pdf_path: Path) -> tuple[str, int]:
     """Compute SHA256 hash and byte count for a PDF file."""
-    sha256 = hashlib.sha256()
-    with open(pdf_path, 'rb') as f:
-        data = f.read()
-        sha256.update(data)
-    return sha256.hexdigest(), len(data)
+    return pdf_fingerprint(pdf_path)
 
 
 def compute_json_hash(data: Dict) -> str:
@@ -305,7 +303,7 @@ class JobBundleBuilder:
         safe_id = self._make_safe_filename(paper_record.get('paper_id', 'unknown'))
         bundle_name = f"job_{safe_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
         bundle_path = self.output_base_dir / bundle_name
-        bundle_path.mkdir(parents=True, exist_ok=True)
+        bundle_path.mkdir(parents=True, exist_ok=False)
         
         # Copy PDF
         pdf_dest = bundle_path / "paper.pdf"
@@ -528,7 +526,8 @@ class JobBundleBuilder:
         # No separators - single author
         return [{'name': author_str}]
 
-    def _make_safe_filename(self, paper_id: str) -> str:
+    @staticmethod
+    def _make_safe_filename(paper_id: str) -> str:
         """Convert paper_id to a safe filename."""
         safe = paper_id.replace(':', '_').replace('/', '_').replace('\\', '_')
         safe = safe.replace('.', '_').replace(' ', '_')

@@ -13,7 +13,7 @@ from contextlib import contextmanager
 
 from core.ae_corpus_dedupe import build_paper_dedupe_fields
 from core.schema_registry import apply_pending_schema_migrations
-from core.paper_identity import IdentityConflict, normalize_doi, normalize_title, resolve_local, supplied
+from core.paper_identity import IdentityConflict, normalize_doi, normalize_title, resolve_local, supplied, verify_pdf_attachment
 
 # Default database path
 DEFAULT_DB_PATH = Path(__file__).parent.parent / "data" / "article_finder.db"
@@ -466,6 +466,7 @@ class Database:
                 current = self._row_to_dict(old)
                 if any(k not in current or current[k] != v for k, v in expected.items()):
                     return None
+            verify_pdf_attachment(old, changes)
             if old and not edit:
                 if (old.get("pdf_path") and changes.get("pdf_path") and
                         old["pdf_path"] != changes["pdf_path"]):
@@ -549,14 +550,27 @@ class Database:
                 isinstance(v, str) and v.strip() for v in (reason, decided_by)):
             raise ValueError("a duplicate decision requires a verdict, reviewer and reason")
         with self.connection() as conn:
-            cursor = conn.execute("UPDATE papers SET duplicate_decision=?, updated_at=? WHERE paper_id=?",
-                                  (verdict, utc_now_iso(), paper_id))
-            if not cursor.rowcount:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
+            if not row:
                 raise ValueError("unknown paper_id")
+            edition = ("paper_id", "doi", "title", "authors", "year", "pdf_sha256")
+            match = ("possible_duplicate", "ae_corpus_match_status", "ae_corpus_match_basis",
+                     "ae_corpus_match_paper_id", "ae_corpus_match_candidates_json",
+                     "ae_corpus_editions_json")
+            peer = conn.execute("SELECT * FROM papers WHERE paper_id=?",
+                                (row["possible_duplicate"],)).fetchone()
+            evidence = json.dumps({
+                "edition": {k: row[k] for k in edition},
+                "other": {k: peer[k] for k in edition} if peer else None,
+                "match": {k: row[k] for k in match},
+            }, sort_keys=True)
+            conn.execute("UPDATE papers SET duplicate_decision=?, updated_at=? WHERE paper_id=?",
+                         (verdict, utc_now_iso(), paper_id))
             conn.execute("""INSERT INTO human_decisions
-                            (paper_id,question,verdict,decided_by,reason)
-                            VALUES (?, 'duplicate', ?, ?, ?)""",
-                         (paper_id, verdict, decided_by, reason))
+                            (paper_id,question,verdict,decided_by,reason,evidence_json)
+                            VALUES (?, 'duplicate', ?, ?, ?, ?)""",
+                         (paper_id, verdict, decided_by, reason, evidence))
 
     def update_paper_status(self, paper_id: str, new_status: str) -> bool:
         """Update paper status with state machine validation."""

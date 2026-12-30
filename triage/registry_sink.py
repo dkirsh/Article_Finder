@@ -9,8 +9,6 @@ ATLAS_SHARED_SRC = REPO_ROOT.parent / "atlas_shared" / "src"
 AE_REPO_ROOT = REPO_ROOT.parent / "Article_Eater_PostQuinean_v1_recovery"
 if str(ATLAS_SHARED_SRC) not in sys.path:
     sys.path.insert(0, str(ATLAS_SHARED_SRC))
-if str(AE_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(AE_REPO_ROOT))
 
 from atlas_shared.registry_sink import SupportsClassificationRegistry  # type: ignore[import-not-found]
 
@@ -59,6 +57,9 @@ class AEUnifiedRegistrySink(SupportsClassificationRegistry):
         details_json: Mapping[str, Any] | None = None,
         classification_fact: Mapping[str, Any] | None = None,
     ) -> Any:
+        # Loading the offline pipeline must not shadow Finder's own scripts.
+        if str(AE_REPO_ROOT) not in sys.path:
+            sys.path.append(str(AE_REPO_ROOT))
         from src.services.notify_registry import notify_registry  # type: ignore[import-not-found]
 
         return notify_registry(

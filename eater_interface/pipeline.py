@@ -5,7 +5,6 @@ Main pipeline coordination between Article Finder and Article Eater
 """
 
 import yaml
-import json
 import time
 from pathlib import Path
 from datetime import datetime
@@ -18,7 +17,7 @@ from core.paper_identity import duplicate_hold_reason
 from triage.classifier import HierarchicalClassifier, TriageFilter
 from triage.question_relevance import QuestionAwareTriageGate, build_question_adjudicator
 from triage.registry_sink import AEUnifiedRegistrySink
-from eater_interface.handoff_contract import BatchBundleBuilder, JobBundleBuilder
+from eater_interface.handoff_contract import HandoffBatch, JobBundleBuilder
 from eater_interface.invoker import EaterInvoker, BatchInvoker, EaterJobQueue, EaterProfile, HITLMode
 from eater_interface.handoff_contract import OutputImporter
 
@@ -286,8 +285,8 @@ class ArticleFinderPipeline:
             paper = self.db.get_paper(paper_id)
             if paper and paper.get('triage_score', 0) >= self.config.auto_queue_threshold:
                 if paper.get('pdf_path') and Path(paper['pdf_path']).exists():
-                    self.job_queue.queue_paper(paper_id)
-                    auto_queued += 1
+                    if self.job_queue.queue_paper(paper_id):
+                        auto_queued += 1
         
         return {
             'processed': len(candidates),
@@ -345,7 +344,7 @@ class ArticleFinderPipeline:
         if not papers:
             return {'bundles_created': 0, 'message': 'No papers to bundle'}
         
-        batch_builder = BatchBundleBuilder(self.config.job_bundles_dir)
+        batch_builder = HandoffBatch(self.db, self.config.job_bundles_dir)
         
         for paper in papers:
             if not paper.get('pdf_path'):
@@ -358,27 +357,19 @@ class ArticleFinderPipeline:
             # Get citations if available
             citations = self.db.get_citations_from(paper['paper_id'])
             
-            batch_builder.add_paper(
-                paper,
-                pdf_path,
-                include_abstract=True,
-                include_citations=bool(citations),
-                citations=citations if citations else None
-            )
-        
+            try:
+                batch_builder.publish(
+                    paper,
+                    queue=True,
+                    include_abstract=True,
+                    include_citations=bool(citations),
+                    citations=citations if citations else None
+                )
+            except Exception as exc:
+                logger.warning("Skipped handoff for %s: %s", paper["paper_id"], exc)
+
         summary = batch_builder.get_summary()
-        summary['bundles_created'] = summary.get('valid', 0)
-        
-        # Queue valid bundles
-        for bundle_path in batch_builder.get_valid_bundles():
-            # Extract paper_id from bundle
-            paper_json = bundle_path / "paper.json"
-            if paper_json.exists():
-                with open(paper_json) as f:
-                    paper_id = json.load(f).get('paper_id')
-                if paper_id:
-                    self.job_queue.queue_paper(paper_id)
-        
+        summary['bundles_created'] = summary['valid']
         return summary
     
     # ================================================================
@@ -476,6 +467,11 @@ class ArticleFinderPipeline:
             summary = self.process_queue(limit=1, profile=profile)
             summaries.append(summary)
             processed += summary.get('total', 0)
+            if not summary.get('total'):
+                # Queued files may be held, stale or missing. Avoid a busy loop.
+                if not continuous:
+                    break
+                time.sleep(max(1, idle_sleep_seconds))
 
             if progress_callback:
                 elapsed = time.monotonic() - start

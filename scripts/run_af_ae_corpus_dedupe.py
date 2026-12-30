@@ -21,6 +21,7 @@ from core.ae_corpus_dedupe import (
     DEFAULT_AE_PAPERS_ROOT,
     DEFAULT_AE_REGISTRY_DB,
     STATUS_MATCHED,
+    _cached_inventory,
     build_paper_dedupe_fields,
 )
 from core.database import Database
@@ -44,6 +45,9 @@ def run_dedupe(
     limit: int | None = None,
 ) -> dict[str, Any]:
     Database(af_db)
+    # A new review must also see uncheckpointed SQLite writes and edits to
+    # individual metadata files, neither of which changes the parent mtime.
+    _cached_inventory.cache_clear()
     report_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     report_path = report_dir / f"ae_corpus_dedupe_{stamp}.json"
@@ -51,8 +55,15 @@ def run_dedupe(
     con = sqlite3.connect(af_db)
     con.row_factory = sqlite3.Row
     cur = con.cursor()
+    # Compare the captured evidence and active decision under the write guard.
+    # A slow lookup cannot undo a more recent review or a newer corpus result.
+    guard = ("paper_id", "doi", "title", "year", "authors", "pdf_sha256", "pdf_path",
+             "possible_duplicate", "duplicate_decision", "duplicate_check_pending",
+             "ae_corpus_match_status", "ae_corpus_match_basis", "ae_corpus_match_paper_id",
+             "ae_corpus_match_candidates_json", "ae_corpus_editions_json", "ae_corpus_deduped_at")
+    condition = " AND ".join(key + " IS ?" for key in guard)
     query = """
-        SELECT paper_id, doi, title, year, triage_decision, pdf_path, atlas_article_type, atlas_primary_topic
+        SELECT *
         FROM papers
         ORDER BY updated_at ASC, created_at ASC
     """
@@ -115,20 +126,21 @@ def run_dedupe(
                 ae_corpus_match_paper_id = ?,
                 ae_corpus_match_confidence = ?,
                 ae_corpus_match_candidates_json = ?,
+                ae_corpus_editions_json = ?,
                 ae_corpus_deduped_at = ?,
                 duplicate_check_pending = 0,
                 updated_at = ?
-            WHERE paper_id = ? AND doi IS ? AND title IS ? AND year IS ?
-            """,
+            WHERE """ + condition,
             (
                 fields["ae_corpus_match_status"],
                 fields["ae_corpus_match_basis"],
                 fields["ae_corpus_match_paper_id"],
                 fields["ae_corpus_match_confidence"],
                 fields["ae_corpus_match_candidates_json"],
+                fields.get("ae_corpus_editions_json"),
                 fields["ae_corpus_deduped_at"],
                 deduped_at,
-                row["paper_id"], row["doi"], row["title"], row["year"],
+                *(row[key] for key in guard),
             ),
         )
         if not cur.rowcount:

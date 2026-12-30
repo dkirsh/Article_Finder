@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -35,6 +36,7 @@ class AECorpusRecord:
     normalized_title: str
     year: int | None
     doi: str
+    edition: str = ""
 
 
 def normalize_doi(value: str | None) -> str:
@@ -83,7 +85,9 @@ def _superseded_ids(lifecycle_db: Path) -> set[str]:
 def _registry_rows(registry_db: Path) -> dict[str, dict[str, Any]]:
     con = sqlite3.connect(registry_db.resolve().as_uri() + "?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
-    rows = con.execute("SELECT paper_id, title, year, doi FROM papers").fetchall()
+    fields = {c[1] for c in con.execute("PRAGMA table_info(papers)")}
+    extra = "".join(", " + key for key in ("sha256", "authors_json") if key in fields)
+    rows = con.execute(f"SELECT paper_id, title, year, doi{extra} FROM papers").fetchall()
     con.close()
     return {str(row["paper_id"]).strip(): dict(row) for row in rows}
 
@@ -91,17 +95,26 @@ def _registry_rows(registry_db: Path) -> dict[str, dict[str, Any]]:
 def _lifecycle_title_rows(lifecycle_db: Path) -> dict[str, dict[str, Any]]:
     con = sqlite3.connect(lifecycle_db.resolve().as_uri() + "?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
+    columns = {c[1] for c in con.execute("PRAGMA table_info(papers)")}
+    metadata = {c[1] for c in con.execute("PRAGMA table_info(paper_metadata)")}
+    authors = ", m.authors_json" if "authors_json" in metadata else ""
+    has_hash = {"paper_id", "sha256"} <= columns
     rows = con.execute(
-        """
-        SELECT paper_id, title_authoritative AS title, publication_year AS year, doi
-        FROM paper_metadata
-        """
+        f"""SELECT m.paper_id, m.title_authoritative AS title, m.publication_year AS year,
+                   m.doi{authors} FROM paper_metadata m"""
     ).fetchall()
+    records = {str(row["paper_id"]).strip(): dict(row) for row in rows}
+    if has_hash:
+        # A registered file can predate its optional bibliographic record.
+        for pid, sha in con.execute("SELECT paper_id, sha256 FROM papers"):
+            records.setdefault(str(pid).strip(), {})["sha256"] = sha
     con.close()
-    return {str(row["paper_id"]).strip(): dict(row) for row in rows}
+    return records
 
 
-def _cache_key(registry_db: Path, lifecycle_db: Path, papers_root: Path) -> tuple[str, str, str, int, int, int]:
+def _cache_key(registry_db: Path, lifecycle_db: Path, papers_root: Path) -> tuple[str, str, str, int, int, int, int, int]:
+    registry_wal = Path(str(registry_db) + "-wal")
+    lifecycle_wal = Path(str(lifecycle_db) + "-wal")
     return (
         str(registry_db),
         str(lifecycle_db),
@@ -109,6 +122,8 @@ def _cache_key(registry_db: Path, lifecycle_db: Path, papers_root: Path) -> tupl
         int(registry_db.stat().st_mtime_ns) if registry_db.exists() else 0,
         int(lifecycle_db.stat().st_mtime_ns) if lifecycle_db.exists() else 0,
         int(papers_root.stat().st_mtime_ns) if papers_root.exists() else 0,
+        registry_wal.stat().st_mtime_ns if registry_wal.exists() else 0,
+        lifecycle_wal.stat().st_mtime_ns if lifecycle_wal.exists() else 0,
     )
 
 
@@ -120,6 +135,8 @@ def _cached_inventory(
     _registry_mtime_ns: int,
     _lifecycle_mtime_ns: int,
     _papers_root_mtime_ns: int,
+    _registry_wal_mtime_ns: int,
+    _lifecycle_wal_mtime_ns: int,
 ) -> tuple[dict[str, tuple[AECorpusRecord, ...]], dict[str, tuple[AECorpusRecord, ...]]]:
     registry_db = Path(registry_db_str)
     lifecycle_db = Path(lifecycle_db_str)
@@ -143,7 +160,9 @@ def _cached_inventory(
         except Exception:
             year = None
         doi = normalize_doi(str(reg.get("doi") or life.get("doi") or ""))
-        records.append(AECorpusRecord(paper_id=paper_id, normalized_title=normalized_title, year=year, doi=doi))
+        edition = hashlib.sha256(json.dumps([reg, life], sort_keys=True).encode()).hexdigest()
+        records.append(AECorpusRecord(paper_id=paper_id, normalized_title=normalized_title,
+                                      year=year, doi=doi, edition=edition))
 
     doi_index: dict[str, list[AECorpusRecord]] = {}
     title_index: dict[str, list[AECorpusRecord]] = {}
@@ -272,7 +291,19 @@ def build_paper_dedupe_fields(
         lifecycle_db=lifecycle_db,
         papers_root=papers_root,
     )
+    editions = {}
+    if match["candidates"]:
+        doi_index, title_index = _inventory_indexes(
+            registry_db=registry_db, lifecycle_db=lifecycle_db, papers_root=papers_root)
+        pool = (doi_index.get(normalize_doi(paper.get("doi")), ())
+                if match["basis"] == BASIS_EXACT_DOI
+                else title_index.get(normalize_title(paper.get("title")), ()))
+        candidates = set(match["candidates"])
+        editions = {r.paper_id: r.edition for r in pool if r.paper_id in candidates}
+        if set(editions) != candidates:
+            raise OSError("Corpus changed during check")
     return {
+        "ae_corpus_editions_json": json.dumps(editions, sort_keys=True),
         "ae_corpus_match_status": match["status"],
         "ae_corpus_match_basis": match["basis"],
         "ae_corpus_match_paper_id": match["paper_id"],

@@ -1261,7 +1261,7 @@ def cmd_zotero(args):
 
 def cmd_build_jobs(args):
     """Create Article Eater job bundles."""
-    from eater_interface.handoff_contract import JobBundleBuilder
+    from eater_interface.handoff_contract import HandoffBatch, HandoffBlocked
     
     from core.paper_identity import duplicate_hold_reason
     db = get_db()
@@ -1275,7 +1275,7 @@ def cmd_build_jobs(args):
     
     print(f"Building job bundles for {len(papers)} papers (status={status})...")
     
-    builder = JobBundleBuilder(output_dir)
+    builder = HandoffBatch(db, output_dir)
     built = 0
     
     for paper in papers:
@@ -1291,10 +1291,13 @@ def cmd_build_jobs(args):
             continue
         
         try:
-            bundle_path = builder.build_bundle(paper, Path(pdf_path))
+            bundle_path = builder.publish(paper)
             built += 1
             if args.verbose:
                 print(f"  Built: {bundle_path}")
+        except HandoffBlocked as e:
+            if args.verbose:
+                print(f"  Skipping {paper['paper_id']}: {e}")
         except Exception as e:
             print(f"  Error building bundle for {paper['paper_id']}: {e}")
     

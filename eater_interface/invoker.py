@@ -16,7 +16,11 @@ import threading
 import queue
 import time
 
-from .handoff_contract import OutputImporter, OutputParser, map_eater_status_to_finder
+from core.database import STATUS_TRANSITIONS, utc_now_iso
+from .handoff_contract import (
+    JobBundleBuilder, OutputImporter, OutputParser, check_handoff, handoff_hold_reason,
+    map_eater_status_to_finder,
+)
 
 
 class EaterProfile(Enum):
@@ -332,18 +336,22 @@ class BatchInvoker:
     ) -> InvocationResult:
         """Process a single bundle and update database."""
         
-        # Update status to eater_running if we have database
         if self.database:
-            paper_json = bundle_path / "paper.json"
-            if paper_json.exists():
-                with open(paper_json) as f:
-                    paper_id = json.load(f).get('paper_id')
-                if paper_id:
-                    try:
-                        self.database.update_paper_status(paper_id, 'eater_running')
-                    except ValueError:
-                        pass  # Status transition not valid
-        
+            paper_id = "unknown"
+            try:
+                with (bundle_path / "paper.json").open(encoding="utf-8") as stream:
+                    paper_id = json.load(stream)["paper_id"]
+                selected = self.database.get_paper(paper_id)
+                if not selected or selected["status"] != "queued_for_eater":
+                    raise ValueError("job is no longer ready")
+                # Commit both transitions at dispatch, never while collecting a batch.
+                _advance_job(
+                    self.database, selected, "sent_to_eater", "eater_running",
+                    bundle=bundle_path,
+                )
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                return InvocationResult(False, paper_id, None, None, str(exc), -1, 0.0)
+
         # Invoke Article Eater
         result = self.invoker.invoke(bundle_path, profile, hitl)
         
@@ -438,6 +446,24 @@ class BatchInvoker:
         }
 
 
+def _advance_job(db, selected, *statuses, bundle=None):
+    """Verify the job and apply any requested transitions under one write guard."""
+    with db.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        paper = check_handoff(db, conn, selected, bundle)
+        if bundle and paper["ae_job_path"] and Path(paper["ae_job_path"]).resolve() != bundle.resolve():
+            raise ValueError("job path changed")
+        current = paper["status"]
+        for status in statuses:
+            if status not in STATUS_TRANSITIONS.get(current, ()):
+                raise ValueError("invalid job transition")
+            conn.execute(
+                "UPDATE papers SET status=?, updated_at=? WHERE paper_id=?",
+                (status, utc_now_iso(), paper["paper_id"]),
+            )
+            current = status
+
+
 class EaterJobQueue:
     """
     Manages a queue of papers to be processed by Article Eater.
@@ -467,7 +493,10 @@ class EaterJobQueue:
             True if successfully queued
         """
         try:
-            self.db.update_paper_status(paper_id, 'queued_for_eater')
+            paper = self.db.get_paper(paper_id)
+            if not paper:
+                return False
+            _advance_job(self.db, paper, "queued_for_eater")
             return True
         except ValueError as e:
             print(f"Cannot queue paper {paper_id}: {e}")
@@ -475,7 +504,10 @@ class EaterJobQueue:
     
     def get_queued_papers(self) -> List[Dict]:
         """Get all papers queued for Article Eater."""
-        return self.db.get_papers_by_status('queued_for_eater')
+        return [
+            p for p in self.db.get_papers_by_status("queued_for_eater")
+            if p["status"] == "queued_for_eater" and not handoff_hold_reason(p)
+        ]
     
     def process_queue(
         self,
@@ -500,29 +532,32 @@ class EaterJobQueue:
         """
         queued = self.get_queued_papers()
         
-        if limit:
-            queued = queued[:limit]
-        
         if not queued:
             return {'total': 0, 'message': 'No papers in queue'}
-        
-        # Find job bundles for queued papers
+
         bundle_paths = []
         for paper in queued:
-            # Look for matching bundle
-            paper_id = paper['paper_id']
-            safe_id = paper_id.replace(':', '_').replace('/', '_')[:50]
-            
-            # Find bundle by pattern
-            bundles = list(job_bundle_dir.glob(f"job_{safe_id}*"))
-            if bundles:
-                bundle_paths.append(bundles[0])
-                # Update status to sent
+            if limit and len(bundle_paths) >= limit:
+                break
+            if paper.get("ae_job_path"):
+                candidates = [Path(paper["ae_job_path"])]
+            else:
+                # Older jobs did not record the published path.
+                prefix = "job_" + JobBundleBuilder._make_safe_filename(paper["paper_id"]) + "_"
+                candidates = sorted(
+                    (p for p in job_bundle_dir.glob("job_*") if p.name.startswith(prefix)),
+                    reverse=True,
+                )
+            for bundle in candidates:
                 try:
-                    self.db.update_paper_status(paper_id, 'sent_to_eater')
-                except ValueError:
-                    pass
-        
+                    if bundle.resolve().parent != job_bundle_dir.resolve():
+                        continue
+                    _advance_job(self.db, paper, bundle=bundle)
+                except (ValueError, KeyError, TypeError, OSError):
+                    continue
+                bundle_paths.append(bundle)
+                break
+
         if not bundle_paths:
             return {'total': 0, 'message': 'No job bundles found for queued papers'}
         

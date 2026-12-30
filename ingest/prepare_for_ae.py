@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.database import Database
 from core.paper_identity import duplicate_hold_reason
-from eater_interface.handoff_contract import BatchBundleBuilder, JobBundleBuilder
+from eater_interface.handoff_contract import HandoffBatch, HandoffBlocked
 
 
 # Default output directory for AE job bundles
@@ -106,7 +106,7 @@ def prepare_papers_for_ae(
         print(f"Preparing {len(papers)} papers for AE...")
         output_dir.mkdir(parents=True, exist_ok=True)
 
-    builder = BatchBundleBuilder(output_dir) if not dry_run else None
+    builder = HandoffBatch(db, output_dir) if not dry_run else None
 
     for i, paper in enumerate(papers):
         paper_id = paper.get('paper_id', 'unknown')
@@ -134,26 +134,14 @@ def prepare_papers_for_ae(
             continue
 
         try:
-            bundle_path = builder.add_paper(
-                paper,
-                pdf_path,
-                include_abstract=True,
-                validate=validate
+            bundle_path = builder.publish(
+                paper, pending=True, include_abstract=True, validate=validate
             )
-
-            if bundle_path:
-                stats['bundled'] += 1
-                stats['bundles'].append(str(bundle_path))
-
-                # Update paper status in database
-                with db.connection() as conn:
-                    conn.execute(
-                        "UPDATE papers SET ae_job_path = ?, ae_status = 'pending' WHERE paper_id = ?",
-                        (str(bundle_path), paper_id)
-                    )
-            else:
-                stats['errors'] += 1
-
+            stats['bundled'] += 1
+            stats['bundles'].append(str(bundle_path))
+        except HandoffBlocked as e:
+            stats['skipped_held'] += 1
+            stats['error_details'].append(f"{paper_id}: {e}")
         except Exception as e:
             stats['errors'] += 1
             stats['error_details'].append(f"{paper_id}: {e}")
@@ -234,7 +222,7 @@ def main():
     print(f"  Total: {stats['total']}")
     print(f"  Bundled: {stats['bundled']}")
     if stats['skipped_held']:
-        print(f"  Skipped (duplicate hold): {stats['skipped_held']}")
+        print(f"  Skipped (handoff blocked): {stats['skipped_held']}")
     if stats['skipped_no_pdf']:
         print(f"  Skipped (no PDF path): {stats['skipped_no_pdf']}")
     if stats['skipped_missing_file']:

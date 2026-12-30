@@ -468,9 +468,9 @@ class DiscoveryOrchestrator:
         stats = self._start_phase(DiscoveryPhase.BUILDING_JOBS)
         
         try:
-            from eater_interface.handoff_contract import BatchBundleBuilder
+            from eater_interface.handoff_contract import HandoffBatch
 
-            builder = BatchBundleBuilder(self.job_dir)
+            builder = HandoffBatch(self.db, self.job_dir)
             
             # Get papers ready for AE
             papers = self.db.get_papers_by_status('send_to_eater', limit=100)
@@ -482,7 +482,7 @@ class DiscoveryOrchestrator:
             
             for paper in papers_with_pdf:
                 try:
-                    bundle_path = builder.add_paper(paper, Path(paper['pdf_path']))
+                    bundle_path = builder.publish(paper)
                     if bundle_path:
                         stats.items_succeeded += 1
                         self.current_run.total_jobs_created += 1

@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from pathlib import Path
 from typing import Optional
 
 # Copied with helper functions from AE 860974c, src/services/article_finder_dedup.py:31-88.
@@ -133,6 +134,37 @@ class IdentityConflict(ValueError):
     """Offered identifiers need human review."""
 
 
+def pdf_fingerprint(path):
+    """Hash and count the same bytes, including when the file is large."""
+    path = Path(path)
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        if not path.is_file():
+            raise IdentityConflict("PDF is missing or not a regular file")
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+                size += len(chunk)
+    except OSError as exc:
+        raise IdentityConflict("cannot read PDF for verification") from exc
+    return digest.hexdigest(), size
+
+
+def verify_pdf_attachment(old, changes):
+    """Check both halves of a partial update against the actual file."""
+    if "pdf_path" not in changes and "pdf_sha256" not in changes:
+        return
+    path = changes.get("pdf_path") or old.get("pdf_path")
+    digests = (old.get("pdf_sha256"), changes.get("pdf_sha256"))
+    if not path or not any(digests):
+        return  # Standalone paths and standalone hashes are valid metadata.
+    actual, size = pdf_fingerprint(path)
+    if any(value and str(value).strip().lower() != actual for value in digests):
+        raise IdentityConflict("PDF SHA-256 mismatch, observed " + actual)
+    changes["pdf_bytes"] = size
+
+
 def duplicate_hold_reason(row):
     required = {
         "duplicate_check_pending",
@@ -146,6 +178,9 @@ def duplicate_hold_reason(row):
         return "duplicate_check_pending"
     if row["duplicate_decision"] == "same":
         return "duplicate_confirmed"
+    if (row["ae_corpus_match_status"] not in ("unmatched", "matched", "ambiguous")
+            or row["duplicate_decision"] not in (None, "distinct")):
+        return "duplicate_check_unknown"
     if row["duplicate_decision"] == "distinct":
         return None
     if row["possible_duplicate"]:

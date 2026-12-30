@@ -608,45 +608,40 @@ def test_import_page_fallback(db, stale, page, monkeypatch):
 
 @pytest.mark.parametrize("caller", ["pipeline", "prepare", "orchestrator"])
 def test_duplicate_holds_prevent_bundling(db, monkeypatch, tmp_path, caller):
-    from eater_interface import handoff_contract, pipeline
+    from eater_interface.handoff_contract import BatchBundleBuilder
     from ingest import prepare_for_ae
 
-    path = tmp_path / "bundle.pdf"
-    path.write_bytes(b"fixture")
-    base = dict(
-        pdf_path=str(path),
-        duplicate_check_pending=0,
-        duplicate_decision=None,
-        possible_duplicate=None,
-        ae_corpus_match_status="unmatched",
-    )
-    rows = [
-        dict(paper_id="unknown", pdf_path=str(path)),
-        dict(
-            base,
-            paper_id="pending",
-            duplicate_check_pending=1,
-            duplicate_decision="distinct",
-        ),
-        dict(base, paper_id="same", duplicate_decision="same"),
-        dict(base, paper_id="possible", possible_duplicate="other"),
-        dict(base, paper_id="ambiguous", ae_corpus_match_status="ambiguous"),
-        dict(base, paper_id="matched", ae_corpus_match_status="matched"),
-        dict(
-            base,
-            paper_id="distinct",
-            duplicate_decision="distinct",
-            ae_corpus_match_status="matched",
-        ),
-        dict(base, paper_id="clear"),
-    ]
+    rows = [dict(paper_id="unknown", pdf_path=str(tmp_path / "unknown.pdf"))]
+    (tmp_path / "unknown.pdf").write_bytes(b"unknown")
+    for pid in ("pending", "same", "possible", "ambiguous", "matched", "distinct", "clear"):
+        path = tmp_path / f"{pid}.pdf"
+        path.write_bytes(pid.encode())
+        db.add_paper(dict(
+            paper_id=pid, title=pid, year=2001, ingest_method="manual",
+            pdf_path=str(path), pdf_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        ))
+        with db.connection() as conn:
+            conn.execute(
+                "UPDATE papers SET duplicate_check_pending=?, possible_duplicate=?, "
+                "ae_corpus_match_status=?, ae_corpus_match_paper_id=? WHERE paper_id=?",
+                (int(pid == "pending"), "other" if pid == "possible" else None,
+                 "matched" if pid in ("distinct", "matched", "pending") else
+                 "ambiguous" if pid == "ambiguous" else "unmatched",
+                 "peer" if pid in ("distinct", "matched", "pending") else None, pid),
+            )
+        if pid in ("distinct", "pending", "same"):
+            db.decide_duplicate(pid, "same" if pid == "same" else "distinct", "test", "fixture")
+        rows.append(db.get_paper(pid))
+
     monkeypatch.setattr(db, "get_papers_by_status", lambda *a, **kw: rows)
-    builder = Mock()
-    builder.get_summary.return_value = {"run_id": "run", "valid": 2}
-    builder.get_valid_bundles.return_value = []
-    builder.add_paper.side_effect = lambda paper, *a, **kw: tmp_path / paper["paper_id"]
-    for module in [handoff_contract, pipeline, prepare_for_ae]:
-        monkeypatch.setattr(module, "BatchBundleBuilder", lambda folder: builder)
+    calls = []
+    original = BatchBundleBuilder.add_paper
+
+    def record(self, paper, path, **kwargs):
+        calls.append(paper["paper_id"])
+        return original(self, paper, path, **kwargs)
+
+    monkeypatch.setattr(BatchBundleBuilder, "add_paper", record)
     if caller == "pipeline":
         runner = ArticleFinderPipeline.__new__(ArticleFinderPipeline)
         runner.config = SimpleNamespace(job_bundles_dir=tmp_path)
@@ -660,7 +655,7 @@ def test_duplicate_holds_prevent_bundling(db, monkeypatch, tmp_path, caller):
         )
         runner.current_run = DiscoveryRun("run", "start")
         runner._run_job_creation_phase()
-    assert [c.args[0]["paper_id"] for c in builder.add_paper.call_args_list] == [
-        "distinct",
-        "clear",
-    ]
+    assert calls == ["distinct", "clear"]
+    assert sorted(
+        json.loads(p.read_text())["paper_id"] for p in tmp_path.glob("job_*/paper.json")
+    ) == ["clear", "distinct"]

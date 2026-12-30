@@ -16,6 +16,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.database import Database
+from core.paper_identity import IdentityConflict, pdf_fingerprint
 from config.loader import get
 
 
@@ -106,6 +107,21 @@ class PDFDownloader:
         if paper.get('pdf_path'):
             pdf_path = Path(paper['pdf_path'])
             if pdf_path.exists():
+                try:
+                    digest, size = pdf_fingerprint(pdf_path)
+                    recorded = paper.get('pdf_sha256')
+                    if digest != str(recorded or '').strip().lower():
+                        # Let the normal write guard record a conflict or fill a
+                        # legacy row whose file has never been fingerprinted.
+                        saved = self.db.update_paper_fields(
+                            paper_id,
+                            {'pdf_path': str(pdf_path), 'pdf_sha256': digest, 'pdf_bytes': size},
+                            expected={'pdf_path': paper['pdf_path'], 'pdf_sha256': recorded},
+                        )
+                        if not saved:
+                            return {'success': False, 'error': 'Cached PDF record changed'}
+                except IdentityConflict as exc:
+                    return {'success': False, 'error': str(exc)}
                 return {'success': True, 'path': str(pdf_path), 'cached': True}
         
         # Get PDF URL from Unpaywall

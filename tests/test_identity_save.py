@@ -213,3 +213,10 @@ def test_generated_id_is_not_an_edit(db):
     assert db.get_paper(pid)["title"] == "Original"
     assert db.get_paper(pid)["status"] == "downloaded"
     assert len(conflicts(db)) == 1
+
+
+@pytest.mark.parametrize("status,decision", [(None,None), ("other","distinct"), ("unmatched","defer")])
+def test_unrecognized_review_state_blocks_handoff(status, decision):
+    from core.paper_identity import duplicate_hold_reason
+    assert duplicate_hold_reason(dict(duplicate_check_pending=0, duplicate_decision=decision,
+                                      possible_duplicate=None, ae_corpus_match_status=status))

@@ -98,6 +98,62 @@ def _migration_identity_decisions(conn: sqlite3.Connection) -> None:
         decided_by TEXT NOT NULL, decided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
 
 
+def _migration_review_evidence(conn: sqlite3.Connection) -> None:
+    _add_column_if_missing(conn, "human_decisions", "evidence_json", "evidence_json TEXT")
+    _add_column_if_missing(conn, "papers", "ae_corpus_editions_json", "ae_corpus_editions_json TEXT")
+    # Earlier approvals have no record of the pair that was compared.
+    conn.execute("""UPDATE papers SET duplicate_decision=NULL, duplicate_check_pending=1
+                    WHERE duplicate_decision='distinct'""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_review_peer ON papers(possible_duplicate)")
+    # A manual hold is conservative. Only a new review can release it.
+    # A distinct approval, in contrast, is scoped to one pair of editions.
+    conn.execute("""CREATE TRIGGER expire_replaced_peer
+        AFTER INSERT ON papers
+        BEGIN
+            UPDATE papers SET duplicate_decision=NULL
+            WHERE possible_duplicate=NEW.paper_id AND duplicate_decision='distinct';
+        END""")
+    conn.execute("""CREATE TRIGGER expire_renamed_peer
+        AFTER UPDATE OF paper_id ON papers WHEN OLD.paper_id IS NOT NEW.paper_id
+        BEGIN
+            UPDATE papers SET duplicate_decision=NULL
+            WHERE (possible_duplicate IN (OLD.paper_id,NEW.paper_id) OR paper_id=NEW.paper_id)
+              AND duplicate_decision='distinct';
+        END""")
+    conn.execute("""CREATE TRIGGER expire_missing_peer
+        AFTER DELETE ON papers
+        BEGIN
+            UPDATE papers SET duplicate_decision=NULL
+            WHERE possible_duplicate=OLD.paper_id AND duplicate_decision='distinct';
+        END""")
+    # Cover both discovery writes and the standalone corpus check. Keep the
+    # original review in human_decisions, including when a local peer changes.
+    conn.execute("""CREATE TRIGGER expire_edition_review
+        AFTER UPDATE OF title, authors, year, doi, pdf_sha256 ON papers
+        WHEN OLD.title IS NOT NEW.title OR OLD.authors IS NOT NEW.authors
+          OR OLD.year IS NOT NEW.year OR OLD.doi IS NOT NEW.doi
+          OR OLD.pdf_sha256 IS NOT NEW.pdf_sha256
+        BEGIN
+            UPDATE papers SET duplicate_decision=NULL
+            WHERE (paper_id=NEW.paper_id OR possible_duplicate=NEW.paper_id)
+              AND duplicate_decision='distinct';
+        END""")
+    conn.execute("""CREATE TRIGGER expire_match_review
+        AFTER UPDATE OF possible_duplicate, ae_corpus_match_status, ae_corpus_match_basis,
+                        ae_corpus_match_paper_id, ae_corpus_match_candidates_json,
+                        ae_corpus_editions_json ON papers
+        WHEN OLD.duplicate_decision='distinct' AND (
+             OLD.possible_duplicate IS NOT NEW.possible_duplicate
+          OR OLD.ae_corpus_match_status IS NOT NEW.ae_corpus_match_status
+          OR OLD.ae_corpus_match_basis IS NOT NEW.ae_corpus_match_basis
+          OR OLD.ae_corpus_match_paper_id IS NOT NEW.ae_corpus_match_paper_id
+          OR OLD.ae_corpus_match_candidates_json IS NOT NEW.ae_corpus_match_candidates_json
+          OR OLD.ae_corpus_editions_json IS NOT NEW.ae_corpus_editions_json)
+        BEGIN
+            UPDATE papers SET duplicate_decision=NULL WHERE paper_id=NEW.paper_id;
+        END""")
+
+
 SCHEMA_MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=3,
@@ -121,6 +177,7 @@ SCHEMA_MIGRATIONS: tuple[SchemaMigration, ...] = (
     ),
     SchemaMigration(7, "Expose local collisions and incomplete AE checks", _migration_duplicate_review),
     SchemaMigration(8, "Record identity conflicts and human decisions", _migration_identity_decisions),
+    SchemaMigration(9, "Bind duplicate review to both editions", _migration_review_evidence),
 )
 
 
