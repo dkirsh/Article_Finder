@@ -478,3 +478,48 @@ def test_other_queue_consumers_respect_open_holds(db):
         worker.resolver.resolve.assert_not_called()
         assert len(db.get_expansion_queue()) == 1
     assert not db.search_papers()
+
+
+@pytest.mark.parametrize("a,b", [
+    ("5′ ends", "5″ ends"), ("A* search", "A search"),
+    ("Cl- transport", "Cl transport"), ("x̄ estimator", "x estimator"),
+    ("x &lt; 3", "x &gt; 3"), ("α waves", "β waves"), ("α before β", "β before α"),
+    ("東京 sample", "北京 sample"), ("असर", "असार"),
+    ("x ≥ 3", "x ≤ 3"), ("x + y", "x − y"), ("-5 degrees", "5 degrees"),
+    ("0.1 ppm", "0 1 ppm"), ("20% gain", "20 gain"),
+])
+def test_distinct_scientific_titles_cannot_exchange_fields(db, a, b):
+    first = candidate("10.9999/waves")
+    first.title = "Assessment of " + a
+    first.year = first.abstract = first.authors = None
+    other = candidate("DOI:10.9999/WAVES")
+    other.title = "Assessment of " + b
+    other.abstract = "Only the second quantity was measured"
+    stats = offer_all(db, first, other)
+    assert stats.errors == 1
+    assert run_queue(db) == (1, 0, 1)
+    assert not db.search_papers()
+    row, = db.get_expansion_queue()
+    assert row["title"] == first.title and row["abstract"] is None
+    with db.connection() as conn:
+        rec, = conn.execute("SELECT offered FROM identity_conflicts").fetchall()
+    assert json.loads(rec[0])["abstract"] == other.abstract
+
+
+@pytest.mark.parametrize("a,b", [
+    ("A café: α-waves", "A CAFE α waves!"),
+    ("<i>α</i> waves", "&alpha; waves"),
+    ("Waves: <sup>2</sup>", "Waves 2"),
+    ("**Field** signals", "field signals"),
+    ("Study of *waves*", "Study of waves"),
+    ("Mixed–case study", " MIXED-case   study."),
+    ("Théorie", "The\u0301orie"),
+])
+def test_typography_only_variants_complete_citation(db, a, b):
+    item = candidate("10.9999/variant")
+    item.title = b
+    db.add_to_expansion_queue(item.doi, a)
+    assert BoundedExpander(db, "")._add_to_queue(item) == "repeat"
+    assert run_queue(db) == (1, 1, 0)
+    paper = db.get_paper_by_doi(item.doi)
+    assert paper["title"] == a and paper["abstract"] == item.abstract

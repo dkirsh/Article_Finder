@@ -1,6 +1,9 @@
 """Shared expansion queue keys and promotion into the paper catalog."""
 
 import hashlib
+import html
+import re
+import unicodedata
 from itertools import combinations
 
 from core.paper_identity import (
@@ -11,10 +14,38 @@ from core.paper_identity import (
 FIELDS = ("title", "authors", "year", "abstract")
 
 
+def _title_evidence(value):
+    """Retain scientific symbols and their positions beyond the fuzzy lookup key."""
+    # Strip only recognized formatting. An inequality between variables
+    # must never disappear as the apparent contents of an HTML tag.
+    value = re.sub(r"</?(?:(?:jats|mml):)?(?:i|b|em|strong|sub|sup|italic|bold|"
+                   r"span|math|mi|mn|mo|msup|msub|mrow)(?:\s+[^<>]*)?>", "", value, flags=re.I)
+    value = re.sub(r"(?<!\w)(\*{1,2})(\S(?:.*?\S)?)\1(?!\w)", r"\2", value)
+    text = unicodedata.normalize("NFD", html.unescape(value).casefold())
+    tokens = []
+    latin = False
+    for i, char in enumerate(text):
+        kind = unicodedata.category(char)[0]
+        if kind == "M":
+            if not latin or char in ("\u0304", "\u0305", "\u20d7"):
+                tokens.append(char)
+            continue
+        latin = kind == "L" and "LATIN" in unicodedata.name(char, "")
+        before, after = text[i - 1:i] if i else "", text[i + 1:i + 2]
+        numeric = (char in ".,:" and before.isdigit() and after.isdigit())
+        sign = char == "-" and (after.isdigit() or not after or after.isspace())
+        if kind in ("L", "N", "S") or numeric or sign or char in "%‰/′″‴⁗*":
+            tokens.append(char)
+        else:
+            tokens.append(" ")
+    evidence = "".join("".join(tokens).split())
+    return normalize_title(evidence), evidence
+
+
 def _value(field, value):
     text = " ".join(str(value).casefold().split())
     if field == "title":
-        return normalize_title(value) or text
+        return _title_evidence(value)
     return text
 
 
